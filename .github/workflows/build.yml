@@ -59,16 +59,10 @@ jobs:
             --name NeuTTS-Android-Engine \
             --dir engine-dist
 
-      - name: Prepare native engine files
+      - name: Prepare NeuTTS Android package
         run: |
-          mkdir -p app/src/main/jniLibs/arm64-v8a
-          mkdir -p app/src/main/cpp/include
-
-          cp engine-dist/libs/arm64-v8a/libneutts.so \
-            app/src/main/jniLibs/arm64-v8a/
-
-          cp engine-dist/include/neutts.h \
-            app/src/main/cpp/include/
+          mkdir -p app/libs
+          cp engine-dist/neutts.aar app/libs/neutts.aar
 
       - name: Build APK
         run: gradle --no-daemon assembleDebug
