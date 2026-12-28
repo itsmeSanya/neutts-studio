@@ -10,6 +10,11 @@ import android.view.View
 import android.widget.*
 import android.text.Editable
 import android.text.TextWatcher
+import android.content.Intent
+import android.net.Uri
+import android.provider.OpenableColumns
+import java.io.File
+import java.io.FileOutputStream
 
 class MainActivity : Activity() {
 
@@ -21,7 +26,16 @@ class MainActivity : Activity() {
 
     private lateinit var textInput: EditText
     private lateinit var charCount: TextView
-    private lateinit var generateButton: TextView
+    private lateinit var modelStatus: TextView
+    private lateinit var voiceSpinner: Spinner
+
+    private val modelFolder: File
+        get() = File(filesDir, "neutts-models")
+
+    private val voiceTranscripts = mapOf(
+        "amelia.mtv" to "It is part of the National Underground Railroad Network",
+        "oscar.mtv" to "Bitcoin mining can be done with graphics cards"
+    )
 
     private fun dp(value: Int): Int =
         (value * resources.displayMetrics.density).toInt()
@@ -48,9 +62,7 @@ class MainActivity : Activity() {
     }
 
     private fun addSpace(parent: LinearLayout, height: Int) {
-        parent.addView(View(this), LinearLayout.LayoutParams(
-            1, dp(height)
-        ))
+        parent.addView(View(this), LinearLayout.LayoutParams(1, dp(height)))
     }
 
     private fun section(
@@ -64,6 +76,148 @@ class MainActivity : Activity() {
             parent.addView(label(subtitle, 12f, muted))
         }
         addSpace(parent, 12)
+    }
+
+    private fun buttonStyle(view: TextView) {
+        view.setTextColor(white)
+        view.textSize = 14f
+        view.gravity = Gravity.CENTER
+        view.setPadding(dp(14), dp(14), dp(14), dp(14))
+        view.background = rounded(accent, 12)
+    }
+
+    private fun chooseModelFiles() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        }
+        startActivityForResult(intent, 1001)
+    }
+
+    private fun getDisplayName(uri: Uri): String {
+        var name = "unknown_file"
+        contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+            val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (index >= 0 && cursor.moveToFirst()) {
+                name = cursor.getString(index) ?: name
+            }
+        }
+        return name
+    }
+
+    private fun importFiles(uris: List<Uri>) {
+        modelStatus.text = "Importing files…"
+
+        Thread {
+            try {
+                if (!modelFolder.exists()) modelFolder.mkdirs()
+
+                var imported = 0
+                val errors = mutableListOf<String>()
+
+                for (uri in uris) {
+                    val name = getDisplayName(uri)
+                    val lower = name.lowercase()
+
+                    val allowed =
+                        lower == "neutts-backbone-q8_0.gguf" ||
+                        lower == "neutts-decoder-q8_0.gguf" ||
+                        lower.endsWith(".mtv")
+
+                    if (!allowed) continue
+
+                    val destination = File(modelFolder, name)
+
+                    contentResolver.openInputStream(uri).use { input ->
+                        if (input == null) {
+                            errors.add(name)
+                        } else {
+                            FileOutputStream(destination).use { output ->
+                                input.copyTo(output)
+                            }
+                            imported++
+                        }
+                    }
+                }
+
+                runOnUiThread {
+                    refreshModelStatus()
+                    val message = if (errors.isEmpty()) {
+                        "$imported file(s) imported."
+                    } else {
+                        "$imported imported. Could not read: ${errors.joinToString()}"
+                    }
+                    Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    modelStatus.text = "Import failed: ${e.message ?: "Unknown error"}"
+                    Toast.makeText(
+                        this,
+                        "Could not import the selected files.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }.start()
+    }
+
+    private fun refreshModelStatus() {
+        val backbone = File(modelFolder, "neutts-backbone-q8_0.gguf").exists()
+        val decoder = File(modelFolder, "neutts-decoder-q8_0.gguf").exists()
+
+        val voices = modelFolder.listFiles()
+            ?.filter { it.isFile && it.name.lowercase().endsWith(".mtv") }
+            ?.map { it.name }
+            ?: emptyList()
+
+        val status = when {
+            backbone && decoder && voices.isNotEmpty() ->
+                "Model files and ${voices.size} voice(s) imported."
+            backbone && decoder ->
+                "Model files imported. Import an .mtv voice file."
+            backbone || decoder ->
+                "One model file found. Import both GGUF files."
+            else ->
+                "No model files imported yet."
+        }
+
+        modelStatus.text = status
+
+        val voiceNames = if (voices.isEmpty()) {
+            listOf("No voice imported")
+        } else {
+            voices
+        }
+
+        voiceSpinner.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            voiceNames
+        )
+    }
+
+    override fun onActivityResult(
+        requestCode: Int,
+        resultCode: Int,
+        data: Intent?
+    ) {
+        super.onActivityResult(requestCode, resultCode, data)
+
+        if (requestCode == 1001 && resultCode == RESULT_OK && data != null) {
+            val selected = mutableListOf<Uri>()
+
+            data.clipData?.let { clip ->
+                for (i in 0 until clip.itemCount) {
+                    selected.add(clip.getItemAt(i).uri)
+                }
+            } ?: data.data?.let { selected.add(it) }
+
+            if (selected.isNotEmpty()) {
+                importFiles(selected)
+            }
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -86,7 +240,6 @@ class MainActivity : Activity() {
             setPadding(dp(20), dp(22), dp(20), dp(30))
         }
 
-        // Header
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -94,15 +247,12 @@ class MainActivity : Activity() {
 
         val brand = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                0, -2, 1f
-            )
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         }
 
         brand.addView(label("NeuTTS Studio", 25f, white, true))
         addSpace(brand, 4)
         brand.addView(label("OFFLINE AI VOICE STUDIO", 10f, muted))
-
         header.addView(brand)
 
         val status = TextView(this).apply {
@@ -118,7 +268,6 @@ class MainActivity : Activity() {
 
         addSpace(content, 28)
 
-        // Welcome
         content.addView(label("Create your voice", 23f, white, true))
         addSpace(content, 6)
         content.addView(label(
@@ -128,7 +277,6 @@ class MainActivity : Activity() {
 
         addSpace(content, 24)
 
-        // Text input card
         val textCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(16), dp(16), dp(14))
@@ -155,7 +303,6 @@ class MainActivity : Activity() {
         }
 
         textCard.addView(textInput)
-
         addSpace(textCard, 10)
 
         charCount = label("0 characters", 11f, muted).apply {
@@ -182,29 +329,46 @@ class MainActivity : Activity() {
 
         addSpace(content, 24)
 
+        // Model file import
+        section(
+            content,
+            "Model installation",
+            "Import your downloaded NeuTTS model and voice files"
+        )
+
+        val importButton = TextView(this).apply {
+            text = "＋     Import model files"
+            buttonStyle(this)
+            setOnClickListener { chooseModelFiles() }
+        }
+
+        content.addView(importButton, LinearLayout.LayoutParams(-1, dp(52)))
+
+        addSpace(content, 10)
+
+        modelStatus = label("No model files imported yet.", 12f, muted)
+        content.addView(modelStatus)
+
+        addSpace(content, 24)
+
         // Voice selection
         section(
             content,
             "Voice selection",
-            "Choose a voice for your speech"
+            "Choose an imported voice for your speech"
         )
 
-        val voices = Spinner(this).apply {
+        voiceSpinner = Spinner(this).apply {
             adapter = ArrayAdapter(
                 this@MainActivity,
                 android.R.layout.simple_spinner_dropdown_item,
-                listOf(
-                    "Default NeuTTS Voice",
-                    "Voice cloning (coming soon)"
-                )
+                listOf("No voice imported")
             )
             setPadding(dp(10), dp(5), dp(10), dp(5))
             background = rounded(card, 12)
         }
 
-        content.addView(voices, LinearLayout.LayoutParams(
-            -1, dp(52)
-        ))
+        content.addView(voiceSpinner, LinearLayout.LayoutParams(-1, dp(52)))
 
         addSpace(content, 24)
 
@@ -216,11 +380,12 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
         }
 
-        speedRow.addView(label("Speech speed", 14f, white, true),
-            LinearLayout.LayoutParams(0, -2, 1f))
+        speedRow.addView(
+            label("Speech speed", 14f, white, true),
+            LinearLayout.LayoutParams(0, -2, 1f)
+        )
 
         speedRow.addView(label("1.0x", 13f, accent, true))
-
         content.addView(speedRow)
 
         val speed = SeekBar(this).apply {
@@ -229,11 +394,10 @@ class MainActivity : Activity() {
         }
 
         content.addView(speed)
-
         addSpace(content, 20)
 
         // Generate button
-        generateButton = TextView(this).apply {
+        val generateButton = TextView(this).apply {
             text = "✦     Generate speech"
             textSize = 16f
             gravity = Gravity.CENTER
@@ -242,29 +406,19 @@ class MainActivity : Activity() {
             setPadding(dp(16), dp(16), dp(16), dp(16))
             background = rounded(accent, 14)
             setOnClickListener {
-                if (textInput.text.isNullOrBlank()) {
-                    Toast.makeText(
-                        this@MainActivity,
-                        "Please enter some text first.",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                } else {
-                    Toast.makeText(
-                        this@MainActivity,
-                        "The AI engine will be connected in the next step.",
-                        Toast.LENGTH_LONG
-                    ).show()
-                }
+                Toast.makeText(
+                    this@MainActivity,
+                    "Speech generation will be connected next.",
+                    Toast.LENGTH_LONG
+                ).show()
             }
         }
 
-        content.addView(generateButton, LinearLayout.LayoutParams(
-            -1, dp(56)
-        ))
+        content.addView(generateButton, LinearLayout.LayoutParams(-1, dp(56)))
 
         addSpace(content, 28)
 
-        // Audio output card
+        // Audio output
         val outputCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(16), dp(16), dp(16))
@@ -291,7 +445,6 @@ class MainActivity : Activity() {
         }
 
         outputCard.addView(player)
-
         addSpace(outputCard, 12)
 
         val export = TextView(this).apply {
@@ -305,7 +458,6 @@ class MainActivity : Activity() {
         }
 
         outputCard.addView(export)
-
         content.addView(outputCard)
 
         addSpace(content, 25)
@@ -319,10 +471,9 @@ class MainActivity : Activity() {
 
         scroll.addView(content)
 
-        root.addView(scroll, LinearLayout.LayoutParams(
-            -1, 0, 1f
-        ))
-
+        root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
+
+        refreshModelStatus()
     }
 }
