@@ -5,6 +5,9 @@ import android.os.Bundle
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.view.Gravity
 import android.view.View
 import android.widget.*
@@ -15,8 +18,17 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import java.io.File
 import java.io.FileOutputStream
+import java.io.BufferedOutputStream
+import java.io.DataOutputStream
+import java.io.IOException
 
 class MainActivity : Activity() {
+
+    companion object {
+        private const val SAMPLE_RATE = 24000
+        private const val REQUEST_IMPORT = 1001
+        private const val REQUEST_EXPORT = 1002
+    }
 
     private val bg = Color.rgb(13, 17, 27)
     private val card = Color.rgb(25, 31, 45)
@@ -28,6 +40,16 @@ class MainActivity : Activity() {
     private lateinit var charCount: TextView
     private lateinit var modelStatus: TextView
     private lateinit var voiceSpinner: Spinner
+    private lateinit var generateButton: TextView
+    private lateinit var outputStatus: TextView
+    private lateinit var playButton: TextView
+    private lateinit var exportButton: TextView
+    private lateinit var speedLabel: TextView
+
+    private var generatedAudio: FloatArray? = null
+    private var audioTrack: AudioTrack? = null
+    private var isGenerating = false
+    private var playbackSpeed = 1.0f
 
     private val modelFolder: File
         get() = File(filesDir, "neutts-models")
@@ -100,7 +122,6 @@ class MainActivity : Activity() {
                     input.copyTo(output)
                 }
             }
-
             return
         }
 
@@ -190,7 +211,7 @@ class MainActivity : Activity() {
             type = "*/*"
             putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
         }
-        startActivityForResult(intent, 1001)
+        startActivityForResult(intent, REQUEST_IMPORT)
     }
 
     private fun getDisplayName(uri: Uri): String {
@@ -320,6 +341,347 @@ class MainActivity : Activity() {
         )
     }
 
+    private fun validateModels(): String? {
+        if (!File(modelFolder, "neutts-backbone-q8_0.gguf").isFile) {
+            return "Backbone model is missing. Import it first."
+        }
+
+        if (!File(modelFolder, "neutts-decoder-q8_0.gguf").isFile) {
+            return "Decoder model is missing. Import it first."
+        }
+
+        if (!File(modelFolder, "neutts-data").isDirectory) {
+            return "NeuTTS engine data is missing. Restart the app."
+        }
+
+        return null
+    }
+
+    private fun generateSpeech() {
+        if (isGenerating) return
+
+        val script = textInput.text.toString().trim()
+
+        if (script.isEmpty()) {
+            Toast.makeText(
+                this,
+                "Please enter some text first.",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+
+        val modelError = validateModels()
+        if (modelError != null) {
+            Toast.makeText(this, modelError, Toast.LENGTH_LONG).show()
+            return
+        }
+
+        val selectedVoice = voiceSpinner.selectedItem?.toString()
+            ?: ""
+
+        val transcript = voiceTranscripts[selectedVoice.lowercase()]
+
+        if (transcript == null) {
+            Toast.makeText(
+                this,
+                "Please select Amelia or Oscar.",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+
+        if (script.length > 1500) {
+            Toast.makeText(
+                this,
+                "For this first test, please use a shorter script.",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+
+        isGenerating = true
+        generateButton.text = "Generating speech…"
+        generateButton.alpha = 0.65f
+        outputStatus.text = "Loading NeuTTS CPU engine…"
+        generatedAudio = null
+        playButton.isEnabled = false
+        exportButton.isEnabled = false
+        playButton.alpha = 0.5f
+        exportButton.alpha = 0.5f
+        releaseAudioTrack()
+
+        Thread {
+            var speaker: Speaker? = null
+
+            try {
+                speaker = Speaker()
+
+                val opened = speaker.open(
+                    folder = modelFolder.absolutePath,
+                    voiceFile = selectedVoice,
+                    transcript = transcript,
+                    language = "en",
+                    threadCount = Runtime.getRuntime()
+                        .availableProcessors()
+                        .coerceIn(1, 8)
+                )
+
+                if (!opened) {
+                    throw IllegalStateException(speaker.lastError())
+                }
+
+                runOnUiThread {
+                    outputStatus.text = "Generating speech on CPU…"
+                }
+
+                val samples = speaker.speak(script)
+
+                if (samples == null || samples.isEmpty()) {
+                    throw IllegalStateException(
+                        speaker.lastError().ifBlank {
+                            "NeuTTS returned no audio."
+                        }
+                    )
+                }
+
+                runOnUiThread {
+                    generatedAudio = samples
+                    outputStatus.text =
+                        "Speech generated successfully. " +
+                        "%.1f seconds of audio.".format(
+                            samples.size.toFloat() / SAMPLE_RATE
+                        )
+
+                    playButton.isEnabled = true
+                    exportButton.isEnabled = true
+                    playButton.alpha = 1f
+                    exportButton.alpha = 1f
+
+                    Toast.makeText(
+                        this,
+                        "Speech generation complete!",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+
+            } catch (e: Exception) {
+                val error = e.message ?: "Unknown generation error."
+
+                runOnUiThread {
+                    outputStatus.text = "Generation failed: $error"
+
+                    Toast.makeText(
+                        this,
+                        "NeuTTS error: $error",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+
+            } finally {
+                try {
+                    speaker?.close()
+                } catch (_: Exception) {
+                }
+
+                runOnUiThread {
+                    isGenerating = false
+                    generateButton.text = "✦     Generate speech"
+                    generateButton.alpha = 1f
+                }
+            }
+        }.start()
+    }
+
+    private fun releaseAudioTrack() {
+        try {
+            audioTrack?.pause()
+            audioTrack?.flush()
+            audioTrack?.release()
+        } catch (_: Exception) {
+        }
+
+        audioTrack = null
+    }
+
+    private fun playGeneratedAudio() {
+        val samples = generatedAudio
+
+        if (samples == null || samples.isEmpty()) {
+            Toast.makeText(
+                this,
+                "Generate speech first.",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+
+        releaseAudioTrack()
+
+        try {
+            val format = AudioFormat.Builder()
+                .setSampleRate(SAMPLE_RATE)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
+                .build()
+
+            val attributes = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(attributes)
+                .setAudioFormat(format)
+                .setTransferMode(AudioTrack.MODE_STATIC)
+                .setBufferSizeInBytes(samples.size * 4)
+                .build()
+
+            val written = track.write(
+                samples,
+                0,
+                samples.size,
+                AudioTrack.WRITE_BLOCKING
+            )
+
+            if (written < 0 || written != samples.size) {
+                track.release()
+                throw IllegalStateException(
+                    "Could not prepare audio playback. Code: $written"
+                )
+            }
+
+            track.setPlaybackRate(
+                (SAMPLE_RATE * playbackSpeed).toInt()
+            )
+
+            track.setNotificationMarkerPosition(samples.size)
+
+            track.setPlaybackPositionUpdateListener(
+                object : AudioTrack.OnPlaybackPositionUpdateListener {
+                    override fun onMarkerReached(track: AudioTrack?) {
+                        runOnUiThread {
+                            outputStatus.text = "Playback finished."
+                        }
+                    }
+
+                    override fun onPeriodicNotification(track: AudioTrack?) {
+                    }
+                }
+            )
+
+            audioTrack = track
+            track.play()
+            outputStatus.text = "Playing generated audio…"
+
+        } catch (e: Exception) {
+            releaseAudioTrack()
+
+            Toast.makeText(
+                this,
+                "Playback error: ${e.message}",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    private fun exportWav() {
+        if (generatedAudio == null) {
+            Toast.makeText(
+                this,
+                "Generate speech before exporting.",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "audio/wav"
+            putExtra(
+                Intent.EXTRA_TITLE,
+                "NeuTTS-generated-audio.wav"
+            )
+        }
+
+        startActivityForResult(intent, REQUEST_EXPORT)
+    }
+
+    private fun writeIntLE(
+        output: DataOutputStream,
+        value: Int
+    ) {
+        output.writeByte(value and 0xff)
+        output.writeByte((value shr 8) and 0xff)
+        output.writeByte((value shr 16) and 0xff)
+        output.writeByte((value shr 24) and 0xff)
+    }
+
+    private fun writeShortLE(
+        output: DataOutputStream,
+        value: Int
+    ) {
+        output.writeByte(value and 0xff)
+        output.writeByte((value shr 8) and 0xff)
+    }
+
+    private fun writeWav(uri: Uri, samples: FloatArray) {
+        Thread {
+            try {
+                val outputStream = contentResolver.openOutputStream(uri)
+                    ?: throw IOException("Could not open output file.")
+
+                outputStream.use { stream ->
+                    DataOutputStream(
+                        BufferedOutputStream(stream)
+                    ).use { output ->
+
+                        val dataSize = samples.size * 2
+
+                        output.writeBytes("RIFF")
+                        writeIntLE(output, 36 + dataSize)
+                        output.writeBytes("WAVE")
+                        output.writeBytes("fmt ")
+                        writeIntLE(output, 16)
+                        writeShortLE(output, 1)
+                        writeShortLE(output, 1)
+                        writeIntLE(output, SAMPLE_RATE)
+                        writeIntLE(output, SAMPLE_RATE * 2)
+                        writeShortLE(output, 2)
+                        writeShortLE(output, 16)
+                        output.writeBytes("data")
+                        writeIntLE(output, dataSize)
+
+                        for (sample in samples) {
+                            val clipped = sample.coerceIn(-1f, 1f)
+                            val pcm = (clipped * 32767f).toInt()
+                            writeShortLE(output, pcm)
+                        }
+                    }
+                }
+
+                runOnUiThread {
+                    outputStatus.text = "WAV file exported successfully."
+
+                    Toast.makeText(
+                        this,
+                        "WAV export complete.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+
+            } catch (e: Exception) {
+                runOnUiThread {
+                    Toast.makeText(
+                        this,
+                        "Export failed: ${e.message}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }.start()
+    }
+
     override fun onActivityResult(
         requestCode: Int,
         resultCode: Int,
@@ -327,10 +689,9 @@ class MainActivity : Activity() {
     ) {
         super.onActivityResult(requestCode, resultCode, data)
 
-        if (requestCode == 1001 &&
-            resultCode == RESULT_OK &&
-            data != null
-        ) {
+        if (resultCode != RESULT_OK || data == null) return
+
+        if (requestCode == REQUEST_IMPORT) {
             val selected = mutableListOf<Uri>()
 
             data.clipData?.let { clip ->
@@ -345,6 +706,17 @@ class MainActivity : Activity() {
                 importFiles(selected)
             }
         }
+
+        if (requestCode == REQUEST_EXPORT) {
+            val uri = data.data ?: return
+            val samples = generatedAudio ?: return
+            writeWav(uri, samples)
+        }
+    }
+
+    override fun onDestroy() {
+        releaseAudioTrack()
+        super.onDestroy()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -540,21 +912,44 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(0, -2, 1f)
         )
 
-        speedRow.addView(
-            label("1.0x", 13f, accent, true)
-        )
-
+        speedLabel = label("1.0x", 13f, accent, true)
+        speedRow.addView(speedLabel)
         content.addView(speedRow)
 
         val speed = SeekBar(this).apply {
             max = 20
             progress = 10
+
+            setOnSeekBarChangeListener(
+                object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(
+                        seekBar: SeekBar?,
+                        progress: Int,
+                        fromUser: Boolean
+                    ) {
+                        playbackSpeed = 0.5f + progress * 0.05f
+                        speedLabel.text = "%.2fx".format(playbackSpeed)
+
+                        audioTrack?.let {
+                            try {
+                                it.setPlaybackRate(
+                                    (SAMPLE_RATE * playbackSpeed).toInt()
+                                )
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+
+                    override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                    override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+                }
+            )
         }
 
         content.addView(speed)
         addSpace(content, 20)
 
-        val generateButton = TextView(this).apply {
+        generateButton = TextView(this).apply {
             text = "✦     Generate speech"
             textSize = 16f
             gravity = Gravity.CENTER
@@ -564,11 +959,7 @@ class MainActivity : Activity() {
             background = rounded(accent, 14)
 
             setOnClickListener {
-                Toast.makeText(
-                    this@MainActivity,
-                    "Speech generation will be connected next.",
-                    Toast.LENGTH_LONG
-                ).show()
+                generateSpeech()
             }
         }
 
@@ -591,39 +982,49 @@ class MainActivity : Activity() {
 
         addSpace(outputCard, 6)
 
-        outputCard.addView(
-            label(
-                "Your generated audio will appear here.",
-                12f,
-                muted
-            )
+        outputStatus = label(
+            "Your generated audio will appear here.",
+            12f,
+            muted
         )
 
+        outputCard.addView(outputStatus)
         addSpace(outputCard, 18)
 
-        val player = TextView(this).apply {
-            text = "▶     00:00                         00:00"
+        playButton = TextView(this).apply {
+            text = "▶     Play generated audio"
             textSize = 14f
             setTextColor(muted)
             gravity = Gravity.CENTER
             setPadding(dp(12), dp(16), dp(12), dp(16))
             background = rounded(Color.rgb(17, 23, 36), 12)
+            isEnabled = false
+            alpha = 0.5f
+
+            setOnClickListener {
+                playGeneratedAudio()
+            }
         }
 
-        outputCard.addView(player)
+        outputCard.addView(playButton)
         addSpace(outputCard, 12)
 
-        val export = TextView(this).apply {
+        exportButton = TextView(this).apply {
             text = "↓     Export WAV"
             textSize = 14f
             gravity = Gravity.CENTER
             setTextColor(muted)
             setPadding(dp(12), dp(13), dp(12), dp(13))
             background = rounded(Color.rgb(35, 42, 59), 12)
-            alpha = 0.65f
+            isEnabled = false
+            alpha = 0.5f
+
+            setOnClickListener {
+                exportWav()
+            }
         }
 
-        outputCard.addView(export)
+        outputCard.addView(exportButton)
         content.addView(outputCard)
 
         addSpace(content, 25)
@@ -647,7 +1048,6 @@ class MainActivity : Activity() {
         setContentView(root)
 
         refreshModelStatus()
-
         prepareEngineData()
     }
 }
