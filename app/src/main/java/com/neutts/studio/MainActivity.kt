@@ -1597,7 +1597,7 @@ class MainActivity : Activity() {
             }
 
             val total = voices.size + modelFiles.size + engineDataFiles.size
-            fileCountLabel.text = "\${total} resource file(s) • \${voices.size} voice(s) • \${modelFiles.size} model(s)"
+            fileCountLabel.text = "${total} resource file(s) • ${voices.size} voice(s) • ${modelFiles.size} model(s)"
 
             fun addHeading(title: String, subtitle: String) {
                 val heading = LinearLayout(this).apply {
@@ -1634,11 +1634,11 @@ class MainActivity : Activity() {
                     val size = if (voice.length() >= 1048576L) {
                         "%.1f MB".format(voice.length() / 1048576f)
                     } else {
-                        "\${(voice.length() / 1024L).coerceAtLeast(1L)} KB"
+                        "${(voice.length() / 1024L).coerceAtLeast(1L)} KB"
                     }
                     addResource(
                         voice.name,
-                        "\${if (transcript.isFile) "Transcript available" else "Transcript missing"} • $size • App voice library"
+                        "${if (transcript.isFile) "Transcript available" else "Transcript missing"} • $size • App voice library"
                     )
                 }
             }
@@ -1651,7 +1651,7 @@ class MainActivity : Activity() {
                     val size = if (model.length() >= 1048576L) {
                         "%.1f MB".format(model.length() / 1048576f)
                     } else {
-                        "\${(model.length() / 1024L).coerceAtLeast(1L)} KB"
+                        "${(model.length() / 1024L).coerceAtLeast(1L)} KB"
                     }
                     addResource(model.name, "Available • $size")
                 }
@@ -1664,20 +1664,20 @@ class MainActivity : Activity() {
                 val engineSize = "%.1f".format(engineDataFiles.sumOf { it.length() } / 1048576f)
                 addResource(
                     "neutts-data/",
-                    "\${engineDataFiles.size} supporting file(s) • $engineSize MB • Available"
+                    "${engineDataFiles.size} supporting file(s) • $engineSize MB • Available"
                 )
                 engineDataFiles.forEach { dataFile ->
                     val relative = dataFile.relativeTo(engineDataFolder).invariantSeparatorsPath
                     val size = if (dataFile.length() >= 1048576L) {
                         "%.1f MB".format(dataFile.length() / 1048576f)
                     } else {
-                        "\${(dataFile.length() / 1024L).coerceAtLeast(1L)} KB"
+                        "${(dataFile.length() / 1024L).coerceAtLeast(1L)} KB"
                     }
                     addResource(relative, size)
                 }
             }
         } catch (e: Exception) {
-            fileCountLabel.text = "Library error: \${e.message}"
+            fileCountLabel.text = "Library error: ${e.message}"
         }
     }
 
