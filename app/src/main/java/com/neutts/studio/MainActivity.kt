@@ -1125,7 +1125,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        releaseAudioTrack()
+        stopPlayback()
         super.onDestroy()
     }
 
