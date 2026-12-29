@@ -1015,7 +1015,7 @@ class MainActivity : Activity() {
                     if (::playbackTimeLabel.isInitialized) {
                         playbackTimeLabel.text = "00:00 / " + formatPlaybackTime(samples.size)
                     }
-                    if (::historyTextView.isInitialized) historyTextView.text = studioLibrary.historyText()
+                    refreshHistory()
                     outputStatus.text =
                         "Speech generated successfully. " +
                         "%.1f seconds of audio across ${chunks.size} section(s).".format(
