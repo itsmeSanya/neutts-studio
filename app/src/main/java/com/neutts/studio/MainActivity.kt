@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.StatFs
 import android.content.ContentValues
 import android.graphics.Color
 import android.graphics.Typeface
@@ -57,6 +58,9 @@ class MainActivity : Activity() {
     private lateinit var voiceSpinner: Spinner
     private lateinit var audioVoiceSpinner: Spinner
     private lateinit var outputFormatSpinner: Spinner
+    private lateinit var mp3BitrateSpinner: Spinner
+    private lateinit var cpuThreadsSpinner: Spinner
+    private lateinit var chunkSizeSpinner: Spinner
     private lateinit var generateButton: TextView
     private lateinit var outputStatus: TextView
     private lateinit var playButton: TextView
@@ -73,6 +77,7 @@ class MainActivity : Activity() {
     private lateinit var historyCountLabel: TextView
     private lateinit var fileListContainer: LinearLayout
     private lateinit var fileCountLabel: TextView
+    private lateinit var libraryInfoLabel: TextView
     private val selectedFileUris = linkedSetOf<String>()
     private val selectedHistoryIds = linkedSetOf<Long>()
     @Volatile private var generatedAudioFileName: String? = null
@@ -98,7 +103,11 @@ class MainActivity : Activity() {
     private var playbackThread: Thread? = null
     private var isGenerating = false
     private var isCreatingVoice = false
+    private var isSavingAudio = false
     private var playbackSpeed = 1.0f
+    @Volatile private var cancelGenerationRequested = false
+    private lateinit var cancelGenerationButton: TextView
+    private val studioPreferences by lazy { getSharedPreferences("studio_settings", MODE_PRIVATE) }
 
     private val playbackUiUpdater = object : Runnable {
         override fun run() {
@@ -455,6 +464,7 @@ class MainActivity : Activity() {
                     val lower = name.lowercase()
                     val allowed = !entry.isDirectory &&
                         entry.name == name &&
+                        !entry.name.contains("\\") &&
                         (lower.endsWith(".mtv") || lower.endsWith(".mtv.transcript"))
                     if (allowed) {
                         val destination = File(modelFolder, name)
@@ -598,12 +608,35 @@ class MainActivity : Activity() {
 
         fun updateVoicePicker(picker: Spinner) {
             val previous = picker.selectedItem?.toString()
+            val saved = if (picker === audioVoiceSpinner) studioPreferences.getString("selected_voice", null) else previous
             picker.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, voiceNames)
-            val index = voiceNames.indexOf(previous)
+            val preferred = saved ?: previous
+            val index = voiceNames.indexOf(preferred)
             if (index >= 0) picker.setSelection(index)
+            if (picker === audioVoiceSpinner) picker.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+                override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+                override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    studioPreferences.edit().putString("selected_voice", voiceNames[position]).apply()
+                }
+            }
         }
         updateVoicePicker(voiceSpinner)
         if (::audioVoiceSpinner.isInitialized) updateVoicePicker(audioVoiceSpinner)
+    }
+
+    private fun selectedThreadCount(): Int {
+        if (!::cpuThreadsSpinner.isInitialized) return studioPreferences.getInt("cpu_threads", 4).coerceIn(1, 8)
+        return (cpuThreadsSpinner.selectedItem?.toString()?.substringBefore(' ')?.toIntOrNull() ?: 4).coerceIn(1, 8)
+    }
+
+    private fun selectedChunkSize(): Int {
+        if (!::chunkSizeSpinner.isInitialized) return studioPreferences.getInt("chunk_size", 1000).coerceIn(500, 1500)
+        return (chunkSizeSpinner.selectedItem?.toString()?.substringBefore(' ')?.toIntOrNull() ?: 1000).coerceIn(500, 1500)
+    }
+
+    private fun selectedMp3Bitrate(): Int {
+        if (!::mp3BitrateSpinner.isInitialized) return studioPreferences.getInt("mp3_bitrate", 128).coerceIn(96, 256)
+        return (mp3BitrateSpinner.selectedItem?.toString()?.substringBefore(' ')?.toIntOrNull() ?: 128).coerceIn(96, 256)
     }
 
     private fun validateModels(): String? {
@@ -702,6 +735,7 @@ class MainActivity : Activity() {
         val outputName = "$safeName.mtv"
         val outputFile = File(modelFolder, outputName)
         val transcriptFile = File(modelFolder, "$outputName.transcript")
+        val temporaryVoiceFile = File(modelFolder, "$outputName.creating")
 
         if (outputFile.exists()) {
             Toast.makeText(
@@ -712,6 +746,7 @@ class MainActivity : Activity() {
             return
         }
 
+        val voiceCreationThreadCount = selectedThreadCount()
         isCreatingVoice = true
         createVoiceButton.text = "Creating custom voice…"
         createVoiceButton.isEnabled = false
@@ -747,9 +782,7 @@ class MainActivity : Activity() {
                     transcript = transcript,
                     outputFile = outputName,
                     language = "en",
-                    threadCount = Runtime.getRuntime()
-                        .availableProcessors()
-                        .coerceIn(1, 8)
+                    threadCount = voiceCreationThreadCount
                 )
 
                 if (!created) {
@@ -792,6 +825,9 @@ class MainActivity : Activity() {
                 }
 
             } catch (e: Exception) {
+                outputFile.delete()
+                transcriptFile.delete()
+                temporaryVoiceFile.delete()
                 val error = e.message ?: "Unknown custom voice error."
 
                 runOnUiThread {
@@ -921,13 +957,29 @@ class MainActivity : Activity() {
             return
         }
 
-        val chunks = splitTextIntoChunks(script)
+        val availableBytes = try { StatFs(modelFolder.absolutePath).availableBytes } catch (_: Exception) { Long.MAX_VALUE }
+        val minimumFreeBytes = maxOf(64L * 1024L * 1024L, script.length.toLong() * 4096L)
+        if (availableBytes < minimumFreeBytes) {
+            val freeMb = availableBytes / (1024L * 1024L)
+            val neededMb = minimumFreeBytes / (1024L * 1024L)
+            Toast.makeText(this, "Not enough free storage for a safe generation. Available: ${freeMb} MB; recommended: ${neededMb} MB. Free some space and retry.", Toast.LENGTH_LONG).show()
+            outputStatus.text = "Generation not started: low storage (${freeMb} MB available)."
+            return
+        }
+
+        val chunks = splitTextIntoChunks(script, selectedChunkSize())
         if (chunks.isEmpty()) {
             Toast.makeText(this, "No readable text was found.", Toast.LENGTH_LONG).show()
             return
         }
 
+        val generationThreadCount = selectedThreadCount()
+        val generationMp3Bitrate = selectedMp3Bitrate()
         isGenerating = true
+        cancelGenerationRequested = false
+        cancelGenerationButton.isEnabled = true
+        cancelGenerationButton.alpha = 1f
+        cancelGenerationButton.text = "Cancel generation"
         generateButton.text = "Generating speech…"
         generateButton.alpha = 0.65f
         outputStatus.text = "Loading NeuTTS CPU engine…"
@@ -957,9 +1009,7 @@ class MainActivity : Activity() {
                     voiceFile = selectedVoice,
                     transcript = transcript,
                     language = "en",
-                    threadCount = Runtime.getRuntime()
-                        .availableProcessors()
-                        .coerceIn(1, 8)
+                    threadCount = generationThreadCount
                 )
 
                 if (!opened) {
@@ -970,6 +1020,7 @@ class MainActivity : Activity() {
                 var totalSamples = 0
 
                 for ((index, chunk) in chunks.withIndex()) {
+                    if (cancelGenerationRequested) throw java.util.concurrent.CancellationException("Generation cancelled by user.")
                     updateGenerationProgress(
                         index,
                         chunks.size,
@@ -987,6 +1038,7 @@ class MainActivity : Activity() {
 
                     audioParts.add(part)
                     totalSamples += part.size
+                    if (cancelGenerationRequested) throw java.util.concurrent.CancellationException("Generation cancelled by user.")
                     updateGenerationProgress(
                         index + 1,
                         chunks.size,
@@ -1001,13 +1053,16 @@ class MainActivity : Activity() {
                     destinationOffset += part.size
                 }
 
+                if (cancelGenerationRequested) throw java.util.concurrent.CancellationException("Generation cancelled by user.")
+                var autoSaveError: String? = null
                 val savedAudioName = try {
                     if (selectedOutputFormat.equals("MP3", ignoreCase = true)) {
-                        studioLibrary.saveMp3(samples, "NeuTTS-$selectedVoice")
+                        studioLibrary.saveMp3(samples, "NeuTTS-$selectedVoice", bitrate = generationMp3Bitrate)
                     } else {
                         studioLibrary.saveWav(samples, "NeuTTS-$selectedVoice")
                     }
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    autoSaveError = e.message ?: "Unknown storage error"
                     null
                 }
                 generatedAudioFileName = savedAudioName
@@ -1031,7 +1086,7 @@ class MainActivity : Activity() {
                         "Speech generated successfully. " +
                         "%.1f seconds of audio across ${chunks.size} section(s).".format(
                             samples.size.toFloat() / SAMPLE_RATE
-                        ) + if (savedAudioName != null) " Saved: $savedAudioName" else " (Auto-save unavailable; use Export WAV.)"
+                        ) + if (savedAudioName != null) " Saved: $savedAudioName" else " (Auto-save failed: ${autoSaveError ?: "unknown storage error"}. Use Save generated audio to retry.)"
 
                     generationProgress.progress = 100
                     progressLabel.text = "Generation complete  •  100%"
@@ -1048,15 +1103,16 @@ class MainActivity : Activity() {
                 }
 
             } catch (e: Exception) {
+                val cancelled = e is java.util.concurrent.CancellationException
                 val error = e.message ?: "Unknown generation error."
 
                 runOnUiThread {
-                    outputStatus.text = "Generation failed: $error"
-                    progressLabel.text = "Generation failed"
+                    outputStatus.text = if (cancelled) "Generation cancelled. No partial audio was saved." else "Generation failed: $error"
+                    progressLabel.text = if (cancelled) "Generation cancelled" else "Generation failed"
 
                     Toast.makeText(
                         this,
-                        "NeuTTS error: $error",
+                        if (cancelled) "Generation cancelled." else "NeuTTS error: $error",
                         Toast.LENGTH_LONG
                     ).show()
                 }
@@ -1069,6 +1125,9 @@ class MainActivity : Activity() {
 
                 runOnUiThread {
                     isGenerating = false
+                    cancelGenerationButton.isEnabled = false
+                    cancelGenerationButton.alpha = 0.5f
+                    cancelGenerationButton.text = "Cancel generation"
                     generateButton.text = "✦     Generate speech"
                     generateButton.alpha = 1f
                 }
@@ -1273,11 +1332,16 @@ class MainActivity : Activity() {
             Toast.makeText(this, "This audio is already saved in the selected format.", Toast.LENGTH_LONG).show()
             return
         }
+        if (isSavingAudio) return
+        isSavingAudio = true
+        exportButton.isEnabled = false
+        exportButton.alpha = 0.5f
         val voice = audioVoiceSpinner.selectedItem?.toString() ?: "NeuTTS"
         val script = textInput.text.toString().trim()
+        val bitrate = selectedMp3Bitrate()
         Thread {
             try {
-                val name = if (extension == ".mp3") studioLibrary.saveMp3(samples, "NeuTTS-$voice") else studioLibrary.saveWav(samples, "NeuTTS-$voice")
+                val name = if (extension == ".mp3") studioLibrary.saveMp3(samples, "NeuTTS-$voice", bitrate = bitrate) else studioLibrary.saveWav(samples, "NeuTTS-$voice")
                 studioLibrary.record("Audio", voice, script, name)
                 generatedAudioFileName = name
                 runOnUiThread {
@@ -1287,6 +1351,12 @@ class MainActivity : Activity() {
                 }
             } catch (e: Exception) {
                 runOnUiThread { outputStatus.text = "Save failed: ${e.message}"; Toast.makeText(this, "Could not save $format: ${e.message}", Toast.LENGTH_LONG).show() }
+            } finally {
+                runOnUiThread {
+                    isSavingAudio = false
+                    exportButton.isEnabled = generatedAudio?.isNotEmpty() == true
+                    exportButton.alpha = if (exportButton.isEnabled) 1f else 0.5f
+                }
             }
         }.start()
     }
@@ -1726,6 +1796,11 @@ class MainActivity : Activity() {
             val engineDataFolder = File(modelFolder, "neutts-data")
             val engineDataFiles = if (engineDataFolder.isDirectory) engineDataFolder.walkTopDown().filter { it.isFile }.toList() else emptyList()
             fileCountLabel.text = "${voices.size + modelFiles.size + engineDataFiles.size} resource file(s) • ${voices.size} voice(s) • ${modelFiles.size} model(s)"
+            val resourceBytes = voices.sumOf { it.length() } + modelFiles.sumOf { it.length() } + engineDataFiles.sumOf { it.length() }
+            val freeBytes = try { StatFs(modelFolder.absolutePath).availableBytes } catch (_: Exception) { 0L }
+            val appVersion = try { packageManager.getPackageInfo(packageName, 0).versionName ?: "unknown" } catch (_: Exception) { "unknown" }
+            fun sizeLabel(bytes: Long): String = if (bytes >= 1024L * 1024L * 1024L) "%.2f GB".format(bytes / (1024f * 1024f * 1024f)) else "%.0f MB".format(bytes / (1024f * 1024f))
+            if (::libraryInfoLabel.isInitialized) libraryInfoLabel.text = "App v$appVersion • Models, voices & engine data: ${sizeLabel(resourceBytes)} • Free internal storage: ${sizeLabel(freeBytes)}"
             fun addHeading(title: String, subtitle: String) { val h = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(2), dp(13), dp(2), dp(7)) }; h.addView(label(title, 15f, white, true)); h.addView(label(subtitle, 10f, muted)); fileListContainer.addView(h) }
             fun addResource(name: String, detail: String) { val row = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(11), dp(11), dp(11), dp(11)); background = rounded(card, 12) }; row.addView(label(name, 12f, white, true)); row.addView(label(detail, 10f, muted)); fileListContainer.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) }) }
             fun addManagedResource(file: File, detail: String, isVoice: Boolean) {
@@ -1764,6 +1839,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        cancelGenerationRequested = true
         stopPlayback()
         super.onDestroy()
     }
@@ -2131,8 +2207,57 @@ class MainActivity : Activity() {
         outputFormatSpinner = Spinner(this).apply {
             adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, listOf("WAV", "MP3"))
             setPadding(dp(10), dp(5), dp(10), dp(5)); background = rounded(card, 12)
+            setSelection(if (studioPreferences.getString("output_format", "WAV") == "MP3") 1 else 0)
+            onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+                override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+                override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    studioPreferences.edit().putString("output_format", if (position == 1) "MP3" else "WAV").apply()
+                }
+            }
         }
         audioPage.addView(outputFormatSpinner, LinearLayout.LayoutParams(-1, dp(48)))
+        addSpace(audioPage, 12)
+        audioPage.addView(label("MP3 quality (bitrate)", 13f, white, true))
+        addSpace(audioPage, 5)
+        mp3BitrateSpinner = Spinner(this).apply {
+            val options = listOf(96, 128, 192, 256)
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, options.map { "$it kbps" })
+            setSelection(options.indexOf(studioPreferences.getInt("mp3_bitrate", 128)).takeIf { it >= 0 } ?: 1)
+            setPadding(dp(10), dp(5), dp(10), dp(5)); background = rounded(card, 12)
+            onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+                override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+                override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) { studioPreferences.edit().putInt("mp3_bitrate", options[position]).apply() }
+            }
+        }
+        audioPage.addView(mp3BitrateSpinner, LinearLayout.LayoutParams(-1, dp(46)))
+        addSpace(audioPage, 12)
+        audioPage.addView(label("CPU threads (more may be faster, but uses more memory)", 13f, white, true))
+        addSpace(audioPage, 5)
+        cpuThreadsSpinner = Spinner(this).apply {
+            val options = listOf(1, 2, 4, 6, 8)
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, options.map { "$it threads" })
+            setSelection(options.indexOf(studioPreferences.getInt("cpu_threads", 4)).takeIf { it >= 0 } ?: 2)
+            setPadding(dp(10), dp(5), dp(10), dp(5)); background = rounded(card, 12)
+            onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+                override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+                override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) { studioPreferences.edit().putInt("cpu_threads", options[position]).apply() }
+            }
+        }
+        audioPage.addView(cpuThreadsSpinner, LinearLayout.LayoutParams(-1, dp(46)))
+        addSpace(audioPage, 12)
+        audioPage.addView(label("Text chunk size (smaller chunks reduce per-section memory use)", 13f, white, true))
+        addSpace(audioPage, 5)
+        chunkSizeSpinner = Spinner(this).apply {
+            val options = listOf(500, 750, 1000, 1250, 1500)
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, options.map { "$it characters" })
+            setSelection(options.indexOf(studioPreferences.getInt("chunk_size", 1000)).takeIf { it >= 0 } ?: 2)
+            setPadding(dp(10), dp(5), dp(10), dp(5)); background = rounded(card, 12)
+            onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+                override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+                override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) { studioPreferences.edit().putInt("chunk_size", options[position]).apply() }
+            }
+        }
+        audioPage.addView(chunkSizeSpinner, LinearLayout.LayoutParams(-1, dp(46)))
         addSpace(audioPage, 16)
         val speedRow = LinearLayout(this).apply {            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -2149,7 +2274,7 @@ class MainActivity : Activity() {
 
         val speed = SeekBar(this).apply {
             max = 20
-            progress = 10
+            progress = studioPreferences.getInt("playback_speed_progress", 10).coerceIn(0, 20)
 
             setOnSeekBarChangeListener(
                 object : SeekBar.OnSeekBarChangeListener {
@@ -2160,6 +2285,7 @@ class MainActivity : Activity() {
                     ) {
                         playbackSpeed = 0.5f + progress * 0.05f
                         speedLabel.text = "%.2fx".format(playbackSpeed)
+                        if (fromUser) studioPreferences.edit().putInt("playback_speed_progress", progress).apply()
 
                         audioTrack?.let {
                             try {
@@ -2198,6 +2324,26 @@ class MainActivity : Activity() {
             generateButton,
             LinearLayout.LayoutParams(-1, dp(56))
         )
+        addSpace(audioPage, 8)
+        cancelGenerationButton = TextView(this).apply {
+            text = "Cancel generation"
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setTextColor(white)
+            setPadding(dp(12), dp(11), dp(12), dp(11))
+            background = rounded(Color.rgb(75, 48, 57), 12)
+            isEnabled = false
+            alpha = 0.5f
+            setOnClickListener {
+                if (isGenerating) {
+                    cancelGenerationRequested = true
+                    text = "Cancelling after current section…"
+                    isEnabled = false
+                    outputStatus.text = "Cancellation requested. Finishing the current section safely…"
+                }
+            }
+        }
+        audioPage.addView(cancelGenerationButton, LinearLayout.LayoutParams(-1, dp(44)))
 
         addSpace(content, 28)
 
@@ -2419,6 +2565,9 @@ class MainActivity : Activity() {
         historyPage.addView(footer)
 
         section(filesPage, "Voice & model library", "Created voices, loaded voices, and offline model files")
+        libraryInfoLabel = label("Checking app version and storage…", 11f, muted)
+        filesPage.addView(libraryInfoLabel)
+        addSpace(filesPage, 7)
         fileCountLabel = label("Loading files…", 12f, muted)
         filesPage.addView(fileCountLabel)
         addSpace(filesPage, 10)

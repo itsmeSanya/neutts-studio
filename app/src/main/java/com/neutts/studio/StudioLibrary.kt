@@ -78,14 +78,15 @@ class StudioLibrary(private val context: Context) {
         return safeName
     }
 
-    fun saveMp3(samples: FloatArray, requestedName: String, folder: String = "Generated Audios"): String {
+    fun saveMp3(samples: FloatArray, requestedName: String, folder: String = "Generated Audios", bitrate: Int = 128): String {
         if (samples.isEmpty()) throw IOException("There is no audio to save.")
         val safeName = requestedName.replace(Regex("[^A-Za-z0-9._-]"), "_").removeSuffix(".mp3").removeSuffix(".wav").take(70).ifBlank { "NeuTTS-audio" } + "-" + System.currentTimeMillis() + ".mp3"
         val uri = createFile(safeName, "audio/mpeg", folder)
         var encoderStream: LameOutputStream? = null
         try {
             val output = openOutput(uri).buffered()
-            val encoder = Lame(24000, 1, 24000, 128, Lame.LameModel.MONO, Lame.LameQuality.GOOD)
+            val safeBitrate = bitrate.coerceIn(96, 256)
+            val encoder = Lame(24000, 1, 24000, safeBitrate, Lame.LameModel.MONO, Lame.LameQuality.GOOD)
             encoderStream = LameOutputStream(encoder, output, 8192)
             var offset = 0
             while (offset < samples.size) {
