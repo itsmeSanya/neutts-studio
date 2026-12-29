@@ -245,6 +245,7 @@ class MainActivity : Activity() {
                     val allowed =
                         lower == "neutts-backbone-q8_0.gguf" ||
                         lower == "neutts-decoder-q8_0.gguf" ||
+                        lower == "neutts-voice-encoder-q8_0.gguf" ||
                         lower.endsWith(".mtv")
 
                     if (!allowed) continue
