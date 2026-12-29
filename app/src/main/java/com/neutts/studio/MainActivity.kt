@@ -59,6 +59,8 @@ class MainActivity : Activity() {
     private lateinit var progressLabel: TextView
     private lateinit var pauseButton: TextView
     private lateinit var stopButton: TextView
+    private lateinit var historyTextView: TextView
+    private lateinit var studioLibrary: StudioLibrary
 
     private lateinit var customVoiceNameInput: EditText
     private lateinit var customTranscriptInput: EditText
@@ -714,8 +716,15 @@ class MainActivity : Activity() {
                 }
 
                 transcriptFile.writeText(transcript)
+                try {
+                    studioLibrary.saveVoice(outputFile)
+                    studioLibrary.record("Voice", safeName, transcript, outputName)
+                } catch (_: Exception) {
+                    // Keep the private working voice even if shared storage is unavailable.
+                }
 
                 runOnUiThread {
+                    if (::historyTextView.isInitialized) historyTextView.text = studioLibrary.historyText()
                     refreshModelStatus()
                     recordingStatus.text =
                         "Custom voice created: $outputName"
@@ -938,13 +947,23 @@ class MainActivity : Activity() {
                     destinationOffset += part.size
                 }
 
+                val savedAudioName = try {
+                    studioLibrary.saveWav(samples, "NeuTTS-$selectedVoice")
+                } catch (_: Exception) {
+                    null
+                }
+                if (savedAudioName != null) {
+                    studioLibrary.record("Audio", selectedVoice, script, savedAudioName)
+                }
+
                 runOnUiThread {
                     generatedAudio = samples
+                    if (::historyTextView.isInitialized) historyTextView.text = studioLibrary.historyText()
                     outputStatus.text =
                         "Speech generated successfully. " +
                         "%.1f seconds of audio across ${chunks.size} section(s).".format(
                             samples.size.toFloat() / SAMPLE_RATE
-                        )
+                        ) + if (savedAudioName != null) " Saved: $savedAudioName" else " (Auto-save unavailable; use Export WAV.)"
 
                     generationProgress.progress = 100
                     progressLabel.text = "Generation complete  •  100%"
@@ -1307,6 +1326,8 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        studioLibrary = StudioLibrary(this)
+        studioLibrary.ensureFolders()
 
         window.statusBarColor = bg
         window.navigationBarColor = bg
@@ -1814,6 +1835,18 @@ class MainActivity : Activity() {
 
         outputCard.addView(exportButton)
         content.addView(outputCard)
+
+        addSpace(content, 22)
+        val historyCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            background = rounded(card, 18)
+        }
+        historyCard.addView(label("Activity history", 17f, white, true))
+        addSpace(historyCard, 8)
+        historyTextView = label(studioLibrary.historyText(), 12f, muted)
+        historyCard.addView(historyTextView)
+        content.addView(historyCard)
 
         addSpace(content, 25)
 
