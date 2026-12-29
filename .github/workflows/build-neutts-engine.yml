@@ -1,6 +1,6 @@
 name: Build NeuTTS Android Engine
 
-# Keep the engine workflow push-triggered so a clean APK rebuild follows pipeline fixes.
+# Build the engine once per main-branch commit; stale completions are filtered by the APK workflow.
 
 on:
   push:
