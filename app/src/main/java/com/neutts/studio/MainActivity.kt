@@ -1581,37 +1581,103 @@ class MainActivity : Activity() {
         if (!::fileListContainer.isInitialized) return
         fileListContainer.removeAllViews()
         try {
-            val files = studioLibrary.listFiles()
-            fileCountLabel.text = "${files.size} file(s) • ${selectedFileUris.size} selected"
-            if (files.isEmpty()) fileListContainer.addView(label("No files yet. Generated audio and created voices will appear here.", 12f, muted))
-            files.forEach { item ->
+            val voices = modelFolder.listFiles()
+                ?.filter { it.isFile && it.name.lowercase().endsWith(".mtv") }
+                ?.sortedBy { it.name.lowercase() }
+                ?: emptyList()
+            val modelFiles = modelFolder.listFiles()
+                ?.filter { it.isFile && it.name.lowercase().endsWith(".gguf") }
+                ?.sortedBy { it.name.lowercase() }
+                ?: emptyList()
+            val engineDataFolder = File(modelFolder, "neutts-data")
+            val engineDataFiles = if (engineDataFolder.isDirectory) {
+                engineDataFolder.walkTopDown().filter { it.isFile }.toList()
+            } else {
+                emptyList()
+            }
+
+            val total = voices.size + modelFiles.size + engineDataFiles.size
+            fileCountLabel.text = "\${total} resource file(s) • \${voices.size} voice(s) • \${modelFiles.size} model(s)"
+
+            fun addHeading(title: String, subtitle: String) {
+                val heading = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(2), dp(13), dp(2), dp(7))
+                }
+                heading.addView(label(title, 15f, white, true))
+                heading.addView(label(subtitle, 10f, muted))
+                fileListContainer.addView(heading)
+            }
+
+            fun addResource(name: String, detail: String) {
                 val row = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(8), dp(8), dp(8), dp(8))
+                    setPadding(dp(11), dp(11), dp(11), dp(11))
                     background = rounded(card, 12)
                 }
-                val check = CheckBox(this).apply {
-                    isChecked = selectedFileUris.contains(item.uri.toString())
-                    buttonTintList = android.content.res.ColorStateList.valueOf(accent)
-                    setOnCheckedChangeListener { _, checked ->
-                        if (checked) selectedFileUris.add(item.uri.toString()) else selectedFileUris.remove(item.uri.toString())
-                        fileCountLabel.text = "${files.size} file(s) • ${selectedFileUris.size} selected"
+                val info = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                info.addView(label(name, 12f, white, true))
+                info.addView(label(detail, 10f, muted))
+                row.addView(info, LinearLayout.LayoutParams(-1, -2))
+                fileListContainer.addView(row, LinearLayout.LayoutParams(-1, -2).apply {
+                    bottomMargin = dp(6)
+                })
+            }
+
+            addHeading("Created & loaded voices", "Every .mtv voice currently available to the app")
+            if (voices.isEmpty()) {
+                addResource("No voices loaded", "Import a voice bundle or create a custom voice.")
+            } else {
+                voices.forEach { voice ->
+                    val transcript = File(modelFolder, voice.name + ".transcript")
+                    val size = if (voice.length() >= 1048576L) {
+                        "%.1f MB".format(voice.length() / 1048576f)
+                    } else {
+                        "\${(voice.length() / 1024L).coerceAtLeast(1L)} KB"
                     }
+                    addResource(
+                        voice.name,
+                        "\${if (transcript.isFile) "Transcript available" else "Transcript missing"} • $size • App voice library"
+                    )
                 }
-                row.addView(check)
-                val info = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    setPadding(dp(5), 0, 0, 0)
-                    setOnClickListener { openLibraryFile(item.uri, item.mimeType) }
+            }
+
+            addHeading("AI models", "Model files stored privately for offline CPU inference")
+            if (modelFiles.isEmpty()) {
+                addResource("No GGUF model files found", "Import the backbone, decoder, and voice encoder models.")
+            } else {
+                modelFiles.forEach { model ->
+                    val size = if (model.length() >= 1048576L) {
+                        "%.1f MB".format(model.length() / 1048576f)
+                    } else {
+                        "\${(model.length() / 1024L).coerceAtLeast(1L)} KB"
+                    }
+                    addResource(model.name, "Available • $size")
                 }
-                info.addView(label(item.name, 12f, white, true))
-                info.addView(label("${item.folder} • ${item.sizeLabel}", 10f, muted))
-                row.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
-                fileListContainer.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(7) })
+            }
+
+            addHeading("NeuTTS engine data", "Runtime assets required by the offline engine")
+            if (!engineDataFolder.isDirectory || engineDataFiles.isEmpty()) {
+                addResource("Engine data not found", "Restart the app to prepare bundled engine data.")
+            } else {
+                val engineSize = "%.1f".format(engineDataFiles.sumOf { it.length() } / 1048576f)
+                addResource(
+                    "neutts-data/",
+                    "\${engineDataFiles.size} supporting file(s) • $engineSize MB • Available"
+                )
+                engineDataFiles.forEach { dataFile ->
+                    val relative = dataFile.relativeTo(engineDataFolder).invariantSeparatorsPath
+                    val size = if (dataFile.length() >= 1048576L) {
+                        "%.1f MB".format(dataFile.length() / 1048576f)
+                    } else {
+                        "\${(dataFile.length() / 1024L).coerceAtLeast(1L)} KB"
+                    }
+                    addResource(relative, size)
+                }
             }
         } catch (e: Exception) {
-            fileCountLabel.text = "Library error: ${e.message}"
+            fileCountLabel.text = "Library error: \${e.message}"
         }
     }
 
@@ -2262,25 +2328,20 @@ class MainActivity : Activity() {
         footer.gravity = Gravity.CENTER
         historyPage.addView(footer)
 
-        section(filesPage, "NeuTTS Studio storage", "Internal Storage/NeuTTS Studio")
+        section(filesPage, "Voice & model library", "Created voices, loaded voices, and offline model files")
         fileCountLabel = label("Loading files…", 12f, muted)
         filesPage.addView(fileCountLabel)
         addSpace(filesPage, 10)
-        val fileActions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        fun fileAction(text: String, action: () -> Unit) = TextView(this).apply {
-            this.text = text
-            textSize = 11f
+        val fileRefresh = TextView(this).apply {
+            text = "↻     Refresh library"
+            textSize = 12f
             gravity = Gravity.CENTER
             setTextColor(white)
-            setPadding(dp(7), dp(11), dp(7), dp(11))
+            setPadding(dp(10), dp(11), dp(10), dp(11))
             background = rounded(Color.rgb(45, 54, 75), 10)
-            setOnClickListener { action() }
+            setOnClickListener { refreshModelStatus(); refreshLibraryFiles() }
         }
-        fileActions.addView(fileAction("Refresh") { refreshLibraryFiles() }, LinearLayout.LayoutParams(0, dp(42), 1f))
-        fileActions.addView(fileAction("Select all") { selectAllFiles() }, LinearLayout.LayoutParams(0, dp(42), 1f).apply { leftMargin = dp(5) })
-        fileActions.addView(fileAction("Rename one") { renameSelectedFile() }, LinearLayout.LayoutParams(0, dp(42), 1f).apply { leftMargin = dp(5) })
-        fileActions.addView(fileAction("Delete selected") { confirmDeleteSelectedFiles() }, LinearLayout.LayoutParams(0, dp(42), 1f).apply { leftMargin = dp(5) })
-        filesPage.addView(fileActions)
+        filesPage.addView(fileRefresh)
         addSpace(filesPage, 12)
         fileListContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         filesPage.addView(fileListContainer)
