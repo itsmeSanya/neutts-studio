@@ -2,6 +2,9 @@ package com.neutts.studio
 
 import android.app.Activity
 import android.os.Bundle
+import android.os.Build
+import android.os.Environment
+import android.content.ContentValues
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -16,11 +19,15 @@ import android.text.TextWatcher
 import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.provider.MediaStore
 import java.io.File
 import java.io.FileOutputStream
 import java.io.BufferedOutputStream
 import java.io.DataOutputStream
 import java.io.IOException
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
 
 class MainActivity : Activity() {
 
@@ -29,6 +36,8 @@ class MainActivity : Activity() {
         private const val REQUEST_IMPORT = 1001
         private const val REQUEST_EXPORT = 1002
         private const val REQUEST_IMPORT_AUDIO = 1003
+        private const val REQUEST_IMPORT_VOICE_BUNDLE = 1004
+        private const val REQUEST_EXPORT_VOICE_BUNDLE = 1005
     }
 
     private val bg = Color.rgb(13, 17, 27)
@@ -291,9 +300,18 @@ class MainActivity : Activity() {
                         lower == "neutts-backbone-q8_0.gguf" ||
                         lower == "neutts-decoder-q8_0.gguf" ||
                         lower == "neutts-voice-encoder-q8_0.gguf" ||
-                        lower.endsWith(".mtv")
+                        lower.endsWith(".mtv") ||
+                        lower.endsWith(".mtv.transcript") ||
+                        lower.endsWith(".zip")
 
                     if (!allowed) continue
+
+                    if (lower.endsWith(".zip")) {
+                        val count = importVoiceBundle(uri)
+                        if (count == 0) errors.add("$name (no valid voice found)")
+                        else imported += count
+                        continue
+                    }
 
                     val destination = File(modelFolder, name)
 
@@ -335,6 +353,153 @@ class MainActivity : Activity() {
                         "Could not import the selected files.",
                         Toast.LENGTH_LONG
                     ).show()
+                }
+            }
+        }.start()
+    }
+
+    private fun selectedVoiceFileName(): String? {
+        if (!::voiceSpinner.isInitialized) return null
+        val name = voiceSpinner.selectedItem?.toString() ?: return null
+        if (!name.lowercase().endsWith(".mtv")) return null
+        return name.takeIf { File(modelFolder, it).isFile }
+    }
+
+    private fun chooseVoiceBundleImport() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "application/zip"
+        }
+        startActivityForResult(intent, REQUEST_IMPORT_VOICE_BUNDLE)
+    }
+
+    private fun createVoiceBundleFile(voiceName: String): File {
+        val voiceFile = File(modelFolder, voiceName)
+        if (!voiceFile.isFile || voiceFile.length() <= 0L) {
+            throw IOException("The selected voice file is missing or empty.")
+        }
+        val transcriptFile = File(modelFolder, "$voiceName.transcript")
+        val bundle = File(cacheDir, voiceName.removeSuffix(".mtv") + "-NeuTTS-Voice.zip")
+        ZipOutputStream(bundle.outputStream().buffered()).use { zip ->
+            zip.putNextEntry(ZipEntry(voiceName))
+            voiceFile.inputStream().buffered().use { it.copyTo(zip) }
+            zip.closeEntry()
+            if (transcriptFile.isFile) {
+                zip.putNextEntry(ZipEntry(transcriptFile.name))
+                transcriptFile.inputStream().buffered().use { it.copyTo(zip) }
+                zip.closeEntry()
+            }
+        }
+        return bundle
+    }
+
+    private fun importVoiceBundle(uri: Uri): Int {
+        var importedVoices = 0
+        var totalBytes = 0L
+        contentResolver.openInputStream(uri).use { raw ->
+            if (raw == null) throw IOException("Could not open the voice bundle.")
+            ZipInputStream(raw.buffered()).use { zip ->
+                while (true) {
+                    val entry = zip.nextEntry ?: break
+                    val name = File(entry.name).name
+                    val lower = name.lowercase()
+                    val allowed = !entry.isDirectory &&
+                        entry.name == name &&
+                        (lower.endsWith(".mtv") || lower.endsWith(".mtv.transcript"))
+                    if (allowed) {
+                        val destination = File(modelFolder, name)
+                        FileOutputStream(destination).use { output ->
+                            val buffer = ByteArray(8192)
+                            while (true) {
+                                val count = zip.read(buffer)
+                                if (count < 0) break
+                                totalBytes += count
+                                if (totalBytes > 100L * 1024L * 1024L) {
+                                    throw IOException("Voice bundle is larger than 100 MB.")
+                                }
+                                output.write(buffer, 0, count)
+                            }
+                        }
+                        if (lower.endsWith(".mtv") && destination.length() > 0L) {
+                            importedVoices++
+                        }
+                    }
+                    zip.closeEntry()
+                }
+            }
+        }
+        return importedVoices
+    }
+
+    private fun exportSelectedVoiceBundle() {
+        val voiceName = selectedVoiceFileName()
+        if (voiceName == null) {
+            Toast.makeText(this, "Select a custom or imported .mtv voice first.", Toast.LENGTH_LONG).show()
+            return
+        }
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "application/zip"
+            putExtra(Intent.EXTRA_TITLE, voiceName.removeSuffix(".mtv") + "-NeuTTS-Voice.zip")
+        }
+        startActivityForResult(intent, REQUEST_EXPORT_VOICE_BUNDLE)
+    }
+
+    private fun shareSelectedVoiceBundle() {
+        val voiceName = selectedVoiceFileName()
+        if (voiceName == null) {
+            Toast.makeText(this, "Select a custom or imported .mtv voice first.", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            Toast.makeText(this, "Direct sharing requires Android 10 or newer. Use Export Voice Bundle instead.", Toast.LENGTH_LONG).show()
+            return
+        }
+        Toast.makeText(this, "Preparing voice bundle…", Toast.LENGTH_SHORT).show()
+        Thread {
+            try {
+                val bundle = createVoiceBundleFile(voiceName)
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, bundle.name)
+                    put(MediaStore.MediaColumns.MIME_TYPE, "application/zip")
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/NeuTTS Studio")
+                }
+                val sharedUri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: throw IOException("Could not create the shared bundle in Downloads.")
+                contentResolver.openOutputStream(sharedUri).use { output ->
+                    if (output == null) throw IOException("Could not write the voice bundle.")
+                    bundle.inputStream().buffered().use { it.copyTo(output) }
+                }
+                runOnUiThread {
+                    val send = Intent(Intent.ACTION_SEND).apply {
+                        type = "application/zip"
+                        putExtra(Intent.EXTRA_STREAM, sharedUri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    startActivity(Intent.createChooser(send, "Share NeuTTS voice bundle"))
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    Toast.makeText(this, "Share failed: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
+    }
+
+    private fun writeVoiceBundle(uri: Uri, voiceName: String) {
+        Thread {
+            try {
+                val bundle = createVoiceBundleFile(voiceName)
+                contentResolver.openOutputStream(uri).use { output ->
+                    if (output == null) throw IOException("Could not open the selected destination.")
+                    bundle.inputStream().buffered().use { it.copyTo(output) }
+                }
+                runOnUiThread {
+                    Toast.makeText(this, "Voice bundle exported successfully.", Toast.LENGTH_LONG).show()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    Toast.makeText(this, "Export failed: ${e.message}", Toast.LENGTH_LONG).show()
                 }
             }
         }.start()
@@ -1109,6 +1274,17 @@ class MainActivity : Activity() {
             }
         }
 
+        if (requestCode == REQUEST_IMPORT_VOICE_BUNDLE) {
+            val uri = data.data ?: return
+            importFiles(listOf(uri))
+        }
+
+        if (requestCode == REQUEST_EXPORT_VOICE_BUNDLE) {
+            val uri = data.data ?: return
+            val voiceName = selectedVoiceFileName() ?: return
+            writeVoiceBundle(uri, voiceName)
+        }
+
         if (requestCode == REQUEST_IMPORT_AUDIO) {
             val uri = data.data ?: return
             selectedRecordingUri = uri
@@ -1303,6 +1479,33 @@ class MainActivity : Activity() {
             voiceSpinner,
             LinearLayout.LayoutParams(-1, dp(52))
         )
+
+        addSpace(content, 10)
+
+        val voiceBundleImportButton = TextView(this).apply {
+            text = "＋     Import voice bundle (.zip)"
+            buttonStyle(this)
+            setOnClickListener { chooseVoiceBundleImport() }
+        }
+        content.addView(voiceBundleImportButton, LinearLayout.LayoutParams(-1, dp(48)))
+
+        addSpace(content, 8)
+
+        val voiceBundleExportButton = TextView(this).apply {
+            text = "↓     Export selected voice bundle"
+            buttonStyle(this)
+            setOnClickListener { exportSelectedVoiceBundle() }
+        }
+        content.addView(voiceBundleExportButton, LinearLayout.LayoutParams(-1, dp(48)))
+
+        addSpace(content, 8)
+
+        val voiceBundleShareButton = TextView(this).apply {
+            text = "↗     Share selected voice bundle"
+            buttonStyle(this)
+            setOnClickListener { shareSelectedVoiceBundle() }
+        }
+        content.addView(voiceBundleShareButton, LinearLayout.LayoutParams(-1, dp(48)))
 
         addSpace(content, 24)
 
