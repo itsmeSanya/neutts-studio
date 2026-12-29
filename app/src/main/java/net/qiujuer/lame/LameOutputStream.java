@@ -5,7 +5,7 @@ import java.io.Flushable;
 import java.io.IOException;
 import java.io.OutputStream;
 
-/** Streaming PCM-to-MP3 adapter using the ARM64-safe LAME wrapper. */
+/** Streaming PCM-to-MP3 adapter using a safely sized LAME output buffer. */
 public class LameOutputStream implements Closeable, Flushable {
     private final Lame lame;
     private final OutputStream outputStream;
@@ -15,17 +15,26 @@ public class LameOutputStream implements Closeable, Flushable {
         this.lame = lame;
         this.outputStream = outputStream;
         int sampleCount = lame.getInChannels() == 1 ? shortBufferSize : shortBufferSize / 2;
-        this.outBuf = new byte[lame.getMp3bufferSize(sampleCount)];
+
+        // LAME's bundled helper underestimates the required buffer for MPEG-2
+        // rates such as 24 kHz. The documented safe bound is 1.25 * samples + 7200.
+        int safeSize = (int) Math.ceil(1.25d * sampleCount + 7200d);
+        int reportedSize = lame.getMp3bufferSize(sampleCount);
+        this.outBuf = new byte[Math.max(safeSize, reportedSize)];
     }
 
     public void write(short[] samples, int length) throws IOException {
+        if (length < 0 || length > samples.length) {
+            throw new IOException("Invalid PCM sample count: " + length);
+        }
         int count = lame.getInChannels() == 1
                 ? lame.encode(samples, samples, length, outBuf)
                 : lame.encodeInterleaved(samples, length >> 1, outBuf);
         if (count > 0) {
             outputStream.write(outBuf, 0, count);
         } else if (count < 0) {
-            throw new IOException("LAME encode failed with code " + count);
+            throw new IOException("LAME encode failed with code " + count
+                    + " (output buffer capacity " + outBuf.length + " bytes)");
         }
     }
 
