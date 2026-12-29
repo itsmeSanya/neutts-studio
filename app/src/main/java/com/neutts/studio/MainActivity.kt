@@ -61,6 +61,8 @@ class MainActivity : Activity() {
     private lateinit var stopButton: TextView
     private lateinit var historyTextView: TextView
     private lateinit var studioLibrary: StudioLibrary
+    private lateinit var fileListContainer: LinearLayout
+    private lateinit var fileCountLabel: TextView
 
     private lateinit var customVoiceNameInput: EditText
     private lateinit var customTranscriptInput: EditText
@@ -1319,6 +1321,28 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun refreshLibraryFiles() {
+        if (!::fileListContainer.isInitialized) return
+        fileListContainer.removeAllViews()
+        try {
+            val files = studioLibrary.listFiles()
+            fileCountLabel.text = "${files.size} file(s) in NeuTTS Studio"
+            if (files.isEmpty()) fileListContainer.addView(label("No files yet. Generated audio and created voices will appear here.", 12f, muted))
+            files.forEach { item ->
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(11), dp(12), dp(11)); background = rounded(card, 12)
+                    setOnClickListener {
+                        try { startActivity(Intent(Intent.ACTION_VIEW).apply { setDataAndType(item.uri, item.mimeType); addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION) }) }
+                        catch (_: Exception) { Toast.makeText(this@MainActivity, "No app can open this file.", Toast.LENGTH_SHORT).show() }
+                    }
+                }
+                row.addView(label(item.name, 13f, white, true))
+                row.addView(label("${item.folder}  •  ${item.sizeLabel}", 11f, muted))
+                fileListContainer.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+            }
+        } catch (e: Exception) { fileCountLabel.text = "Library error: ${e.message}" }
+    }
+
     override fun onDestroy() {
         stopPlayback()
         super.onDestroy()
@@ -1371,8 +1395,30 @@ class MainActivity : Activity() {
 
         header.addView(status)
         content.addView(header)
-
-        addSpace(content, 28)
+        addSpace(content, 16)
+        val navRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        val voicePage = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val audioPage = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val filesPage = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val historyPage = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val pages = listOf(voicePage, audioPage, filesPage, historyPage)
+        fun showPage(selected: Int) {
+            pages.forEachIndexed { index, page -> page.visibility = if (index == selected) View.VISIBLE else View.GONE }
+            for (index in 0 until navRow.childCount) (navRow.getChildAt(index) as TextView).background = rounded(if (index == selected) accent else card, 10)
+        }
+        listOf("Voices", "Audio", "Files", "History").forEachIndexed { index, name ->
+            val tab = TextView(this).apply {
+                text = name; textSize = 12f; gravity = Gravity.CENTER; setTextColor(white)
+                setPadding(dp(4), dp(13), dp(4), dp(13)); background = rounded(if (index == 1) accent else card, 10)
+                setOnClickListener { showPage(index) }
+            }
+            navRow.addView(tab, LinearLayout.LayoutParams(0, dp(44), 1f).apply { if (index > 0) leftMargin = dp(5) })
+        }
+        content.addView(navRow)
+        addSpace(content, 16)
+        pages.forEach { content.addView(it) }
+        showPage(1)
+        addSpace(audioPage, 12)
 
         content.addView(
             label("Create your voice", 23f, white, true)
@@ -1444,12 +1490,12 @@ class MainActivity : Activity() {
             override fun afterTextChanged(s: Editable?) {}
         })
 
-        content.addView(textCard)
+        audioPage.addView(textCard)
 
         addSpace(content, 24)
 
         section(
-            content,
+            voicePage,
             "Model installation",
             "Import your downloaded NeuTTS model and voice files"
         )
@@ -1462,7 +1508,7 @@ class MainActivity : Activity() {
             }
         }
 
-        content.addView(
+        voicePage.addView(
             importButton,
             LinearLayout.LayoutParams(-1, dp(52))
         )
@@ -1475,12 +1521,12 @@ class MainActivity : Activity() {
             muted
         )
 
-        content.addView(modelStatus)
+        voicePage.addView(modelStatus)
 
         addSpace(content, 24)
 
         section(
-            content,
+            voicePage,
             "Voice selection",
             "Choose an imported or custom voice for your speech"
         )
@@ -1496,7 +1542,7 @@ class MainActivity : Activity() {
             background = rounded(card, 12)
         }
 
-        content.addView(
+        voicePage.addView(
             voiceSpinner,
             LinearLayout.LayoutParams(-1, dp(52))
         )
@@ -1508,7 +1554,7 @@ class MainActivity : Activity() {
             buttonStyle(this)
             setOnClickListener { chooseVoiceBundleImport() }
         }
-        content.addView(voiceBundleImportButton, LinearLayout.LayoutParams(-1, dp(48)))
+        voicePage.addView(voiceBundleImportButton, LinearLayout.LayoutParams(-1, dp(48)))
 
         addSpace(content, 8)
 
@@ -1517,7 +1563,7 @@ class MainActivity : Activity() {
             buttonStyle(this)
             setOnClickListener { exportSelectedVoiceBundle() }
         }
-        content.addView(voiceBundleExportButton, LinearLayout.LayoutParams(-1, dp(48)))
+        voicePage.addView(voiceBundleExportButton, LinearLayout.LayoutParams(-1, dp(48)))
 
         addSpace(content, 8)
 
@@ -1526,7 +1572,7 @@ class MainActivity : Activity() {
             buttonStyle(this)
             setOnClickListener { shareSelectedVoiceBundle() }
         }
-        content.addView(voiceBundleShareButton, LinearLayout.LayoutParams(-1, dp(48)))
+        voicePage.addView(voiceBundleShareButton, LinearLayout.LayoutParams(-1, dp(48)))
 
         addSpace(content, 24)
 
@@ -1632,12 +1678,12 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(-1, dp(52))
         )
 
-        content.addView(customVoiceCard)
+        voicePage.addView(customVoiceCard)
 
         addSpace(content, 24)
 
         section(
-            content,
+            audioPage,
             "Speech settings",
             "Customize your output"
         )
@@ -1654,7 +1700,7 @@ class MainActivity : Activity() {
 
         speedLabel = label("1.0x", 13f, accent, true)
         speedRow.addView(speedLabel)
-        content.addView(speedRow)
+        audioPage.addView(speedRow)
 
         val speed = SeekBar(this).apply {
             max = 20
@@ -1686,7 +1732,7 @@ class MainActivity : Activity() {
             )
         }
 
-        content.addView(speed)
+        audioPage.addView(speed)
         addSpace(content, 20)
 
         generateButton = TextView(this).apply {
@@ -1703,7 +1749,7 @@ class MainActivity : Activity() {
             }
         }
 
-        content.addView(
+        audioPage.addView(
             generateButton,
             LinearLayout.LayoutParams(-1, dp(56))
         )
@@ -1834,7 +1880,7 @@ class MainActivity : Activity() {
         }
 
         outputCard.addView(exportButton)
-        content.addView(outputCard)
+        audioPage.addView(outputCard)
 
         addSpace(content, 22)
         val historyCard = LinearLayout(this).apply {
@@ -1842,11 +1888,11 @@ class MainActivity : Activity() {
             setPadding(dp(16), dp(16), dp(16), dp(16))
             background = rounded(card, 18)
         }
-        historyCard.addView(label("Activity history", 17f, white, true))
+        historyCard.addView(label("Creation and generation history", 17f, white, true))
         addSpace(historyCard, 8)
         historyTextView = label(studioLibrary.historyText(), 12f, muted)
         historyCard.addView(historyTextView)
-        content.addView(historyCard)
+        historyPage.addView(historyCard)
 
         addSpace(content, 25)
 
@@ -1857,8 +1903,21 @@ class MainActivity : Activity() {
         )
 
         footer.gravity = Gravity.CENTER
-        content.addView(footer)
+        historyPage.addView(footer)
 
+        section(filesPage, "NeuTTS Studio storage", "Shared Internal Storage library")
+        fileCountLabel = label("Loading files…", 12f, muted)
+        filesPage.addView(fileCountLabel)
+        addSpace(filesPage, 10)
+        val refreshFilesButton = TextView(this).apply {
+            text = "↻     Refresh files"; buttonStyle(this)
+            setOnClickListener { refreshLibraryFiles() }
+        }
+        filesPage.addView(refreshFilesButton, LinearLayout.LayoutParams(-1, dp(46)))
+        addSpace(filesPage, 12)
+        fileListContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        filesPage.addView(fileListContainer)
+        refreshLibraryFiles()
         scroll.addView(content)
 
         root.addView(
