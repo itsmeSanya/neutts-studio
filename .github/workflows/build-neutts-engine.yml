@@ -1,5 +1,7 @@
 name: Build NeuTTS Android Engine
 
+# Keep the engine workflow push-triggered so a clean APK rebuild follows pipeline fixes.
+
 on:
   push:
     branches:
