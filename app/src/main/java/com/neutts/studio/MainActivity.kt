@@ -46,6 +46,10 @@ class MainActivity : Activity() {
     private lateinit var playButton: TextView
     private lateinit var exportButton: TextView
     private lateinit var speedLabel: TextView
+    private lateinit var generationProgress: ProgressBar
+    private lateinit var progressLabel: TextView
+    private lateinit var pauseButton: TextView
+    private lateinit var stopButton: TextView
 
     private lateinit var customVoiceNameInput: EditText
     private lateinit var customTranscriptInput: EditText
@@ -54,7 +58,10 @@ class MainActivity : Activity() {
 
     private var selectedRecordingUri: Uri? = null
     private var generatedAudio: FloatArray? = null
-    private var audioTrack: AudioTrack? = null
+    @Volatile private var audioTrack: AudioTrack? = null
+    @Volatile private var playbackStopRequested = false
+    @Volatile private var playbackPaused = false
+    private var playbackThread: Thread? = null
     private var isGenerating = false
     private var isCreatingVoice = false
     private var playbackSpeed = 1.0f
@@ -589,6 +596,62 @@ class MainActivity : Activity() {
         }.start()
     }
 
+
+    private fun splitTextIntoChunks(text: String, maxChunkLength: Int = 1000): List<String> {
+        val chunks = mutableListOf<String>()
+        val paragraphs = text.replace("\\r", "").split(Regex("\\n+"))
+        var current = StringBuilder()
+
+        fun flush() {
+            val value = current.toString().trim()
+            if (value.isNotEmpty()) chunks.add(value)
+            current = StringBuilder()
+        }
+
+        fun appendPiece(piece: String) {
+            val clean = piece.trim()
+            if (clean.isEmpty()) return
+            if (clean.length <= maxChunkLength) {
+                if (current.isNotEmpty() && current.length + clean.length + 1 > maxChunkLength) flush()
+                if (current.isNotEmpty()) current.append(" ")
+                current.append(clean)
+            } else {
+                val words = clean.split(Regex("\\s+"))
+                for (word in words) {
+                    if (word.length > maxChunkLength) {
+                        flush()
+                        var offset = 0
+                        while (offset < word.length) {
+                            val end = (offset + maxChunkLength).coerceAtMost(word.length)
+                            chunks.add(word.substring(offset, end))
+                            offset = end
+                        }
+                    } else {
+                        if (current.isNotEmpty() && current.length + word.length + 1 > maxChunkLength) flush()
+                        if (current.isNotEmpty()) current.append(" ")
+                        current.append(word)
+                    }
+                }
+            }
+        }
+
+        for (paragraph in paragraphs) {
+            val sentences = paragraph.trim().split(Regex("(?<=[.!?])\\s+"))
+            for (sentence in sentences) appendPiece(sentence)
+            if (current.isNotEmpty()) flush()
+        }
+        flush()
+        return chunks
+    }
+
+    private fun updateGenerationProgress(done: Int, total: Int, message: String) {
+        runOnUiThread {
+            val percent = if (total <= 0) 0 else (done * 100 / total).coerceIn(0, 100)
+            generationProgress.progress = percent
+            progressLabel.text = "$message  •  $percent%"
+        }
+    }
+
     private fun generateSpeech() {
         if (isGenerating) return
 
@@ -623,12 +686,18 @@ class MainActivity : Activity() {
             return
         }
 
-        if (script.length > 1500) {
+        if (script.length > 30000) {
             Toast.makeText(
                 this,
-                "For this first test, please use a shorter script.",
+                "Please keep the script within 30,000 characters.",
                 Toast.LENGTH_LONG
             ).show()
+            return
+        }
+
+        val chunks = splitTextIntoChunks(script)
+        if (chunks.isEmpty()) {
+            Toast.makeText(this, "No readable text was found.", Toast.LENGTH_LONG).show()
             return
         }
 
@@ -636,12 +705,18 @@ class MainActivity : Activity() {
         generateButton.text = "Generating speech…"
         generateButton.alpha = 0.65f
         outputStatus.text = "Loading NeuTTS CPU engine…"
+        progressLabel.text = "Preparing ${chunks.size} sections…"
+        generationProgress.progress = 0
         generatedAudio = null
         playButton.isEnabled = false
         exportButton.isEnabled = false
+        pauseButton.isEnabled = false
+        stopButton.isEnabled = false
         playButton.alpha = 0.5f
         exportButton.alpha = 0.5f
-        releaseAudioTrack()
+        pauseButton.alpha = 0.5f
+        stopButton.alpha = 0.5f
+        stopPlayback()
 
         Thread {
             var speaker: Speaker? = null
@@ -663,28 +738,51 @@ class MainActivity : Activity() {
                     throw IllegalStateException(speaker.lastError())
                 }
 
-                runOnUiThread {
-                    outputStatus.text = "Generating speech on CPU…"
+                val audioParts = ArrayList<FloatArray>(chunks.size)
+                var totalSamples = 0
+
+                for ((index, chunk) in chunks.withIndex()) {
+                    updateGenerationProgress(
+                        index,
+                        chunks.size,
+                        "Generating section ${index + 1}/${chunks.size}"
+                    )
+
+                    val part = speaker.speak(chunk)
+                    if (part == null || part.isEmpty()) {
+                        throw IllegalStateException(
+                            speaker.lastError().ifBlank {
+                                "NeuTTS returned no audio for section ${index + 1}."
+                            }
+                        )
+                    }
+
+                    audioParts.add(part)
+                    totalSamples += part.size
+                    updateGenerationProgress(
+                        index + 1,
+                        chunks.size,
+                        "Completed section ${index + 1}/${chunks.size}"
+                    )
                 }
 
-                val samples = speaker.speak(script)
-
-                if (samples == null || samples.isEmpty()) {
-                    throw IllegalStateException(
-                        speaker.lastError().ifBlank {
-                            "NeuTTS returned no audio."
-                        }
-                    )
+                val samples = FloatArray(totalSamples)
+                var destinationOffset = 0
+                for (part in audioParts) {
+                    System.arraycopy(part, 0, samples, destinationOffset, part.size)
+                    destinationOffset += part.size
                 }
 
                 runOnUiThread {
                     generatedAudio = samples
                     outputStatus.text =
                         "Speech generated successfully. " +
-                        "%.1f seconds of audio.".format(
+                        "%.1f seconds of audio across ${chunks.size} section(s).".format(
                             samples.size.toFloat() / SAMPLE_RATE
                         )
 
+                    generationProgress.progress = 100
+                    progressLabel.text = "Generation complete  •  100%"
                     playButton.isEnabled = true
                     exportButton.isEnabled = true
                     playButton.alpha = 1f
@@ -702,6 +800,7 @@ class MainActivity : Activity() {
 
                 runOnUiThread {
                     outputStatus.text = "Generation failed: $error"
+                    progressLabel.text = "Generation failed"
 
                     Toast.makeText(
                         this,
@@ -725,30 +824,60 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    private fun releaseAudioTrack() {
+    private fun stopPlayback() {
+        playbackStopRequested = true
+        playbackPaused = false
+        val track = audioTrack
+        audioTrack = null
         try {
-            audioTrack?.pause()
-            audioTrack?.flush()
-            audioTrack?.release()
+            track?.pause()
+            track?.flush()
+            track?.stop()
+            track?.release()
         } catch (_: Exception) {
         }
+        runOnUiThread {
+            if (::pauseButton.isInitialized) {
+                pauseButton.text = "Ⅱ     Pause"
+                pauseButton.isEnabled = false
+                pauseButton.alpha = 0.5f
+            }
+            if (::stopButton.isInitialized) {
+                stopButton.isEnabled = false
+                stopButton.alpha = 0.5f
+            }
+        }
+    }
 
-        audioTrack = null
+    private fun pauseOrResumePlayback() {
+        val track = audioTrack ?: return
+        try {
+            if (playbackPaused) {
+                track.play()
+                playbackPaused = false
+                pauseButton.text = "Ⅱ     Pause"
+                outputStatus.text = "Playback resumed…"
+            } else {
+                track.pause()
+                playbackPaused = true
+                pauseButton.text = "▶     Resume"
+                outputStatus.text = "Playback paused."
+            }
+        } catch (e: Exception) {
+            outputStatus.text = "Playback control error: ${e.message}"
+        }
     }
 
     private fun playGeneratedAudio() {
         val samples = generatedAudio
-
         if (samples == null || samples.isEmpty()) {
-            Toast.makeText(
-                this,
-                "Generate speech first.",
-                Toast.LENGTH_SHORT
-            ).show()
+            Toast.makeText(this, "Generate speech first.", Toast.LENGTH_SHORT).show()
             return
         }
 
-        releaseAudioTrack()
+        stopPlayback()
+        playbackStopRequested = false
+        playbackPaused = false
 
         try {
             val format = AudioFormat.Builder()
@@ -762,58 +891,99 @@ class MainActivity : Activity() {
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                 .build()
 
+            val minimumBuffer = AudioTrack.getMinBufferSize(
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_OUT_MONO,
+                AudioFormat.ENCODING_PCM_FLOAT
+            )
+            if (minimumBuffer <= 0) {
+                throw IllegalStateException("This device does not support float audio playback.")
+            }
+
             val track = AudioTrack.Builder()
                 .setAudioAttributes(attributes)
                 .setAudioFormat(format)
-                .setTransferMode(AudioTrack.MODE_STATIC)
-                .setBufferSizeInBytes(samples.size * 4)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .setBufferSizeInBytes(maxOf(minimumBuffer, 16384))
                 .build()
 
-            val written = track.write(
-                samples,
-                0,
-                samples.size,
-                AudioTrack.WRITE_BLOCKING
-            )
-
-            if (written < 0 || written != samples.size) {
+            if (track.state != AudioTrack.STATE_INITIALIZED) {
                 track.release()
-                throw IllegalStateException(
-                    "Could not prepare audio playback. Code: $written"
-                )
+                throw IllegalStateException("Could not initialize audio playback.")
             }
 
-            track.setPlaybackRate(
-                (SAMPLE_RATE * playbackSpeed).toInt()
-            )
+            track.setPlaybackRate((SAMPLE_RATE * playbackSpeed).toInt())
+            audioTrack = track
+            track.play()
+            playButton.text = "▶     Playing audio…"
+            pauseButton.text = "Ⅱ     Pause"
+            pauseButton.isEnabled = true
+            stopButton.isEnabled = true
+            pauseButton.alpha = 1f
+            stopButton.alpha = 1f
+            outputStatus.text = "Playing generated audio…"
 
-            track.setNotificationMarkerPosition(samples.size)
-
-            track.setPlaybackPositionUpdateListener(
-                object : AudioTrack.OnPlaybackPositionUpdateListener {
-                    override fun onMarkerReached(track: AudioTrack?) {
-                        runOnUiThread {
-                            outputStatus.text = "Playback finished."
+            playbackThread = Thread {
+                try {
+                    var offset = 0
+                    val blockSize = 4096
+                    while (offset < samples.size && !playbackStopRequested) {
+                        val activeTrack = audioTrack ?: break
+                        val count = minOf(blockSize, samples.size - offset)
+                        val written = activeTrack.write(
+                            samples,
+                            offset,
+                            count,
+                            AudioTrack.WRITE_BLOCKING
+                        )
+                        if (written < 0) {
+                            throw IllegalStateException("Audio output error: $written")
+                        }
+                        if (written == 0) {
+                            Thread.sleep(10)
+                        } else {
+                            offset += written
                         }
                     }
 
-                    override fun onPeriodicNotification(track: AudioTrack?) {
+                    if (!playbackStopRequested) {
+                        val activeTrack = audioTrack
+                        if (activeTrack != null) {
+                            while (!playbackStopRequested &&
+                                activeTrack.playbackHeadPosition.toLong() < samples.size.toLong()
+                            ) {
+                                Thread.sleep(40)
+                            }
+                        }
+                    }
+
+                    if (!playbackStopRequested) {
+                        runOnUiThread {
+                            outputStatus.text = "Playback finished."
+                            playButton.text = "▶     Play generated audio"
+                        }
+                        stopPlayback()
+                    }
+                } catch (e: Exception) {
+                    if (!playbackStopRequested) {
+                        runOnUiThread {
+                            outputStatus.text = "Playback error: ${e.message}"
+                            Toast.makeText(
+                                this,
+                                "Playback error: ${e.message}",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                        stopPlayback()
                     }
                 }
-            )
-
-            audioTrack = track
-            track.play()
-            outputStatus.text = "Playing generated audio…"
-
+            }.apply {
+                name = "NeuTTS-Audio-Playback"
+                start()
+            }
         } catch (e: Exception) {
-            releaseAudioTrack()
-
-            Toast.makeText(
-                this,
-                "Playback error: ${e.message}",
-                Toast.LENGTH_LONG
-            ).show()
+            stopPlayback()
+            Toast.makeText(this, "Playback error: ${e.message}", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -1335,6 +1505,25 @@ class MainActivity : Activity() {
         )
 
         outputCard.addView(outputStatus)
+        addSpace(outputCard, 12)
+
+        progressLabel = label("Waiting for generation…", 11f, muted)
+        outputCard.addView(progressLabel)
+        addSpace(outputCard, 6)
+
+        generationProgress = ProgressBar(
+            this,
+            null,
+            android.R.attr.progressBarStyleHorizontal
+        ).apply {
+            max = 100
+            progress = 0
+            progressTintList = android.content.res.ColorStateList.valueOf(accent)
+        }
+        outputCard.addView(
+            generationProgress,
+            LinearLayout.LayoutParams(-1, dp(7))
+        )
         addSpace(outputCard, 18)
 
         playButton = TextView(this).apply {
@@ -1353,6 +1542,56 @@ class MainActivity : Activity() {
         }
 
         outputCard.addView(playButton)
+        addSpace(outputCard, 8)
+
+        val playbackControls = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+
+        pauseButton = TextView(this).apply {
+            text = "Ⅱ     Pause"
+            textSize = 13f
+            setTextColor(white)
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(14), dp(10), dp(14))
+            background = rounded(Color.rgb(35, 42, 59), 12)
+            isEnabled = false
+            alpha = 0.5f
+            setOnClickListener { pauseOrResumePlayback() }
+        }
+        playbackControls.addView(
+            pauseButton,
+            LinearLayout.LayoutParams(0, dp(48), 1f)
+        )
+
+        val controlGap = View(this)
+        playbackControls.addView(
+            controlGap,
+            LinearLayout.LayoutParams(dp(10), 1)
+        )
+
+        stopButton = TextView(this).apply {
+            text = "■     Stop"
+            textSize = 13f
+            setTextColor(white)
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(14), dp(10), dp(14))
+            background = rounded(Color.rgb(75, 42, 52), 12)
+            isEnabled = false
+            alpha = 0.5f
+            setOnClickListener {
+                stopPlayback()
+                playButton.text = "▶     Play generated audio"
+                outputStatus.text = "Playback stopped."
+            }
+        }
+        playbackControls.addView(
+            stopButton,
+            LinearLayout.LayoutParams(0, dp(48), 1f)
+        )
+
+        outputCard.addView(playbackControls)
         addSpace(outputCard, 12)
 
         exportButton = TextView(this).apply {
