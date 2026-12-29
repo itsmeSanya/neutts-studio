@@ -19,6 +19,8 @@ class Speaker {
 
     external fun nativeSpeak(text: ByteArray): FloatArray?
 
+    external fun nativeCancel()
+
     external fun nativeCreateVoice(
         folder: String,
         encoderFile: String,
@@ -82,6 +84,10 @@ class Speaker {
             outputFile,
             threadCount
         )
+    }
+
+    fun cancel() {
+        nativeCancel()
     }
 
     fun lastError(): String {

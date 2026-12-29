@@ -106,6 +106,7 @@ class MainActivity : Activity() {
     private var isSavingAudio = false
     private var playbackSpeed = 1.0f
     @Volatile private var cancelGenerationRequested = false
+    @Volatile private var activeSpeaker: Speaker? = null
     private lateinit var cancelGenerationButton: TextView
     private val studioPreferences by lazy { getSharedPreferences("studio_settings", MODE_PRIVATE) }
 
@@ -342,79 +343,85 @@ class MainActivity : Activity() {
     }
 
     private fun importFiles(uris: List<Uri>) {
-        modelStatus.text = "Importing files…"
-
+        modelStatus.text = "Importing files safely…"
         Thread {
+            var imported = 0
+            val errors = mutableListOf<String>()
             try {
-                if (!modelFolder.exists()) modelFolder.mkdirs()
-
-                var imported = 0
-                val errors = mutableListOf<String>()
-
+                if (!modelFolder.exists() && !modelFolder.mkdirs()) {
+                    throw IOException("Could not create the private model folder.")
+                }
                 for (uri in uris) {
                     val name = getDisplayName(uri)
                     val lower = name.lowercase()
-
-                    val allowed =
-                        lower == "neutts-backbone-q8_0.gguf" ||
-                        lower == "neutts-decoder-q8_0.gguf" ||
-                        lower == "neutts-voice-encoder-q8_0.gguf" ||
-                        lower.endsWith(".mtv") ||
-                        lower.endsWith(".mtv.transcript") ||
-                        lower.endsWith(".zip")
-
-                    if (!allowed) continue
-
-                    if (lower.endsWith(".zip")) {
-                        val count = importVoiceBundle(uri)
-                        if (count == 0) errors.add("$name (no valid voice found)")
-                        else imported += count
-                        continue
-                    }
-
-                    val destination = File(modelFolder, name)
-
-                    contentResolver.openInputStream(uri).use { input ->
-                        if (input == null) {
-                            errors.add(name)
+                    try {
+                        if (name.isBlank() || File(name).name != name || name.contains("/") ||
+                            name.contains("\\") || name == "." || name == "..") {
+                            throw IOException("Unsafe or invalid filename.")
+                        }
+                        val allowed = lower == "neutts-backbone-q8_0.gguf" ||
+                            lower == "neutts-decoder-q8_0.gguf" ||
+                            lower == "neutts-voice-encoder-q8_0.gguf" ||
+                            lower.endsWith(".mtv") || lower.endsWith(".mtv.transcript") ||
+                            lower.endsWith(".zip")
+                        if (!allowed) throw IOException("Unsupported file type.")
+                        if (lower.endsWith(".zip")) {
+                            imported += importVoiceBundle(uri)
                         } else {
-                            FileOutputStream(destination).use { output ->
-                                input.copyTo(output)
-                            }
+                            copyUriToPrivateFileAtomically(uri, File(modelFolder, name))
                             imported++
                         }
+                    } catch (e: Exception) {
+                        errors.add("$name: ${e.message ?: "Import failed"}")
                     }
                 }
-
                 runOnUiThread {
                     refreshModelStatus()
-
-                    val message = if (errors.isEmpty()) {
-                        "$imported file(s) imported."
-                    } else {
-                        "$imported imported. Could not read: ${errors.joinToString()}"
+                    refreshLibraryFiles()
+                    val message = buildString {
+                        append("$imported file(s) imported.")
+                        if (errors.isNotEmpty()) append(" Failed: ${errors.joinToString("; ")}")
                     }
-
-                    Toast.makeText(
-                        this,
-                        message,
-                        Toast.LENGTH_LONG
-                    ).show()
+                    Toast.makeText(this, message, Toast.LENGTH_LONG).show()
                 }
-
             } catch (e: Exception) {
                 runOnUiThread {
-                    modelStatus.text =
-                        "Import failed: ${e.message ?: "Unknown error"}"
-
-                    Toast.makeText(
-                        this,
-                        "Could not import the selected files.",
-                        Toast.LENGTH_LONG
-                    ).show()
+                    modelStatus.text = "Import failed: ${e.message ?: "Unknown error"}"
+                    Toast.makeText(this, modelStatus.text, Toast.LENGTH_LONG).show()
                 }
             }
         }.start()
+    }
+
+    private fun copyUriToPrivateFileAtomically(uri: Uri, destination: File) {
+        val stamp = System.currentTimeMillis()
+        val temporary = File(modelFolder, ".${destination.name}.$stamp.importing")
+        val backup = File(modelFolder, ".${destination.name}.$stamp.backup")
+        try {
+            val input = contentResolver.openInputStream(uri)
+                ?: throw IOException("Android could not open the selected file.")
+            input.use { source ->
+                FileOutputStream(temporary).use { output ->
+                    source.copyTo(output)
+                    output.fd.sync()
+                }
+            }
+            if (!temporary.isFile || temporary.length() <= 0L) {
+                throw IOException("The selected file is empty.")
+            }
+            if (destination.exists() && !destination.renameTo(backup)) {
+                throw IOException("Could not safely replace the existing file.")
+            }
+            if (!temporary.renameTo(destination)) {
+                if (backup.exists()) backup.renameTo(destination)
+                throw IOException("Could not move the imported file into place.")
+            }
+            backup.delete()
+        } finally {
+            temporary.delete()
+            if (backup.exists() && !destination.exists()) backup.renameTo(destination)
+            else backup.delete()
+        }
     }
 
     private fun selectedVoiceFileName(): String? {
@@ -453,22 +460,44 @@ class MainActivity : Activity() {
     }
 
     private fun importVoiceBundle(uri: Uri): Int {
-        var importedVoices = 0
+        val staging = File(modelFolder, ".voice-import-${System.currentTimeMillis()}")
+        val backupFolder = File(staging, "backups")
+        if (!staging.mkdirs()) throw IOException("Could not prepare a safe import workspace.")
+        val stagedFiles = linkedMapOf<String, File>()
+        val committed = mutableListOf<File>()
+        val backups = linkedMapOf<File, File>()
         var totalBytes = 0L
-        contentResolver.openInputStream(uri).use { raw ->
-            if (raw == null) throw IOException("Could not open the voice bundle.")
-            ZipInputStream(raw.buffered()).use { zip ->
-                while (true) {
-                    val entry = zip.nextEntry ?: break
-                    val name = File(entry.name).name
-                    val lower = name.lowercase()
-                    val allowed = !entry.isDirectory &&
-                        entry.name == name &&
-                        !entry.name.contains("\\") &&
-                        (lower.endsWith(".mtv") || lower.endsWith(".mtv.transcript"))
-                    if (allowed) {
-                        val destination = File(modelFolder, name)
-                        FileOutputStream(destination).use { output ->
+        try {
+            val raw = contentResolver.openInputStream(uri)
+                ?: throw IOException("Could not open the voice bundle.")
+            raw.use { source ->
+                ZipInputStream(source.buffered()).use { zip ->
+                    while (true) {
+                        val entry = zip.nextEntry ?: break
+                        if (entry.isDirectory) {
+                            zip.closeEntry()
+                            continue
+                        }
+                        val name = entry.name
+                        val lower = name.lowercase()
+                        val safeEntry = name.isNotBlank() && File(name).name == name &&
+                            !name.contains("/") && !name.contains("\\") &&
+                            name != "." && name != ".."
+                        if (!safeEntry) throw IOException("The voice bundle contains an unsafe file path.")
+                        val isVoice = lower.endsWith(".mtv")
+                        val isTranscript = lower.endsWith(".mtv.transcript")
+                        if (!isVoice && !isTranscript) {
+                            zip.closeEntry()
+                            continue
+                        }
+                        if (!Regex("^[A-Za-z0-9._-]+$").matches(name) || name.startsWith(".")) {
+                            throw IOException("The voice bundle contains an invalid filename: $name")
+                        }
+                        if (stagedFiles.containsKey(name)) {
+                            throw IOException("The voice bundle contains duplicate file: $name")
+                        }
+                        val staged = File(staging, name)
+                        FileOutputStream(staged).use { output ->
                             val buffer = ByteArray(8192)
                             while (true) {
                                 val count = zip.read(buffer)
@@ -479,16 +508,52 @@ class MainActivity : Activity() {
                                 }
                                 output.write(buffer, 0, count)
                             }
+                            output.fd.sync()
                         }
-                        if (lower.endsWith(".mtv") && destination.length() > 0L) {
-                            importedVoices++
-                        }
+                        if (staged.length() <= 0L) throw IOException("The bundle contains an empty file: $name")
+                        stagedFiles[name] = staged
+                        zip.closeEntry()
                     }
-                    zip.closeEntry()
                 }
             }
+            val voices = stagedFiles.keys.filter { it.lowercase().endsWith(".mtv") }
+            if (voices.isEmpty()) throw IOException("No valid .mtv voice was found in the bundle.")
+            for (voice in voices) {
+                if (!stagedFiles.containsKey("$voice.transcript")) {
+                    throw IOException("The voice $voice has no matching transcript.")
+                }
+            }
+            val orphanTranscripts = stagedFiles.keys.filter {
+                it.lowercase().endsWith(".mtv.transcript") &&
+                    !voices.contains(it.removeSuffix(".transcript"))
+            }
+            if (orphanTranscripts.isNotEmpty()) {
+                throw IOException("The bundle contains a transcript without its matching voice.")
+            }
+            if (!backupFolder.mkdirs()) throw IOException("Could not prepare import rollback.")
+            for ((name, staged) in stagedFiles) {
+                val destination = File(modelFolder, name)
+                if (destination.exists()) {
+                    val backup = File(backupFolder, name)
+                    if (!destination.renameTo(backup)) {
+                        throw IOException("Could not safely replace existing file: $name")
+                    }
+                    backups[destination] = backup
+                }
+                if (!staged.renameTo(destination)) throw IOException("Could not install imported file: $name")
+                committed.add(destination)
+            }
+            backups.values.forEach { it.delete() }
+            return voices.size
+        } catch (e: Exception) {
+            committed.forEach { it.delete() }
+            for ((destination, backup) in backups) {
+                if (backup.exists()) backup.renameTo(destination)
+            }
+            throw e
+        } finally {
+            staging.deleteRecursively()
         }
-        return importedVoices
     }
 
     private fun exportSelectedVoiceBundle() {
@@ -842,6 +907,7 @@ class MainActivity : Activity() {
                 }
 
             } finally {
+                activeSpeaker = null
                 try {
                     speaker?.close()
                 } catch (_: Exception) {
@@ -1015,6 +1081,7 @@ class MainActivity : Activity() {
                 if (!opened) {
                     throw IllegalStateException(speaker.lastError())
                 }
+                activeSpeaker = speaker
 
                 val audioParts = ArrayList<FloatArray>(chunks.size)
                 var totalSamples = 0
@@ -1028,6 +1095,9 @@ class MainActivity : Activity() {
                     )
 
                     val part = speaker.speak(chunk)
+                    if (cancelGenerationRequested) {
+                        throw java.util.concurrent.CancellationException("Generation cancelled by user.")
+                    }
                     if (part == null || part.isEmpty()) {
                         throw IllegalStateException(
                             speaker.lastError().ifBlank {
@@ -1840,6 +1910,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         cancelGenerationRequested = true
+        activeSpeaker?.cancel()
         stopPlayback()
         super.onDestroy()
     }
@@ -2337,9 +2408,10 @@ class MainActivity : Activity() {
             setOnClickListener {
                 if (isGenerating) {
                     cancelGenerationRequested = true
-                    text = "Cancelling after current section…"
+                    activeSpeaker?.cancel()
+                    text = "Cancelling current section…"
                     isEnabled = false
-                    outputStatus.text = "Cancellation requested. Finishing the current section safely…"
+                    outputStatus.text = "Cancellation requested. Stopping native synthesis…"
                 }
             }
         }

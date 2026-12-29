@@ -4,6 +4,8 @@
 #include <mutex>
 #include <string>
 #include <cstdint>
+#include <atomic>
+#include <vector>
 
 namespace {
 
@@ -11,6 +13,7 @@ neutts_model *g_model = nullptr;
 neutts_voice *g_voice = nullptr;
 std::mutex g_mutex;
 std::string g_error;
+std::atomic<bool> g_cancel_requested{false};
 
 std::string from_jstring(JNIEnv *env, jstring value) {
     if (value == nullptr) return {};
@@ -92,6 +95,7 @@ Java_com_neutts_studio_Speaker_nativeOpen(
     std::lock_guard<std::mutex> lock(g_mutex);
 
     close_engine();
+    g_cancel_requested.store(false);
     g_error.clear();
 
     const std::string folder = from_jstring(env, folder_value);
@@ -133,6 +137,27 @@ Java_com_neutts_studio_Speaker_nativeOpen(
     return JNI_TRUE;
 }
 
+namespace {
+
+struct StreamAudioBuffer {
+    std::vector<float> samples;
+};
+
+int collect_stream_audio(const float *samples, size_t count, void *user) {
+    if (g_cancel_requested.load()) return 0;
+    if (samples == nullptr || count == 0 || user == nullptr) return 1;
+    auto *buffer = static_cast<StreamAudioBuffer *>(user);
+    if (count > static_cast<size_t>(0x7fffffff) - buffer->samples.size()) {
+        g_error = "Generated audio is too large to return to Android.";
+        g_cancel_requested.store(true);
+        return 0;
+    }
+    buffer->samples.insert(buffer->samples.end(), samples, samples + count);
+    return g_cancel_requested.load() ? 0 : 1;
+}
+
+}
+
 extern "C" JNIEXPORT jfloatArray JNICALL
 Java_com_neutts_studio_Speaker_nativeSpeak(
     JNIEnv *env,
@@ -142,90 +167,89 @@ Java_com_neutts_studio_Speaker_nativeSpeak(
     std::lock_guard<std::mutex> lock(g_mutex);
     g_error.clear();
 
-    if (g_model == nullptr || g_voice == nullptr ||
-        text_value == nullptr) {
+    if (g_model == nullptr || g_voice == nullptr || text_value == nullptr) {
         g_error = "Load a model and voice before generating speech.";
         return nullptr;
     }
 
     const jsize length = env->GetArrayLength(text_value);
-
     if (length <= 0) {
         g_error = "Enter some text first.";
         return nullptr;
     }
 
     std::string text(static_cast<size_t>(length), '\0');
-
     env->GetByteArrayRegion(
         text_value,
         0,
         length,
         reinterpret_cast<jbyte *>(&text[0])
     );
-
     if (env->ExceptionCheck()) {
         g_error = "Could not read the text input.";
         return nullptr;
     }
 
+    StreamAudioBuffer buffer;
     neutts_audio *audio = nullptr;
-
-    const neutts_status status = neutts_synthesize(
+    const neutts_status status = neutts_synthesize_stream(
         g_model,
         g_voice,
         text.c_str(),
         "en",
         0,
+        collect_stream_audio,
+        &buffer,
         &audio
     );
 
-    if (status != NEUTTS_OK || audio == nullptr) {
+    if (g_cancel_requested.load()) {
+        g_error = "Speech generation cancelled by user.";
+        if (audio != nullptr) neutts_audio_free(audio);
+        return nullptr;
+    }
+
+    if (status != NEUTTS_OK) {
         capture_error("Speech generation failed.");
-
-        if (audio != nullptr) {
-            neutts_audio_free(audio);
-        }
-
+        if (audio != nullptr) neutts_audio_free(audio);
         return nullptr;
     }
 
-    size_t sample_count = 0;
+    if (audio != nullptr) neutts_audio_free(audio);
 
-    const float *samples =
-        neutts_audio_samples(audio, &sample_count);
-
-    if (samples == nullptr || sample_count == 0 ||
-        sample_count > static_cast<size_t>(0x7fffffff)) {
-        g_error = "NeuTTS returned empty or invalid audio.";
-        neutts_audio_free(audio);
+    if (buffer.samples.empty()) {
+        g_error = "NeuTTS returned empty audio.";
         return nullptr;
     }
 
-    jfloatArray result =
-        env->NewFloatArray(static_cast<jsize>(sample_count));
-
+    jfloatArray result = env->NewFloatArray(
+        static_cast<jsize>(buffer.samples.size())
+    );
     if (result == nullptr) {
         g_error = "Not enough memory to prepare the audio.";
-        neutts_audio_free(audio);
         return nullptr;
     }
 
     env->SetFloatArrayRegion(
         result,
         0,
-        static_cast<jsize>(sample_count),
-        samples
+        static_cast<jsize>(buffer.samples.size()),
+        buffer.samples.data()
     );
-
-    neutts_audio_free(audio);
-
     if (env->ExceptionCheck()) {
         g_error = "Could not transfer the generated audio.";
         return nullptr;
     }
 
     return result;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_neutts_studio_Speaker_nativeCancel(
+    JNIEnv *,
+    jobject
+) {
+    g_cancel_requested.store(true);
 }
 
 extern "C" JNIEXPORT jboolean JNICALL

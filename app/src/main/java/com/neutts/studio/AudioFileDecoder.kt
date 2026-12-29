@@ -11,8 +11,27 @@ import java.nio.ByteOrder
 
 object AudioFileDecoder {
 
+    private class FloatSamples(initialCapacity: Int = 65536) {
+        private var values = FloatArray(initialCapacity)
+        var size: Int = 0
+            private set
+
+        fun add(value: Float) {
+            if (size == values.size) {
+                val nextSize = (values.size * 2).coerceAtLeast(values.size + 1)
+                values = values.copyOf(nextSize)
+            }
+            values[size++] = value
+        }
+
+        fun isEmpty(): Boolean = size == 0
+
+        fun toFloatArray(): FloatArray = values.copyOf(size)
+    }
+
     private const val TARGET_SAMPLE_RATE = 24000
     private const val TIMEOUT_US = 10000L
+    private const val MAX_RECORDING_SECONDS = 300
 
     fun decode(
         context: Context,
@@ -54,7 +73,9 @@ object AudioFileDecoder {
             codec.configure(inputFormat, null, null, 0)
             codec.start()
 
-            val decoded = ArrayList<Float>()
+            val decoded = FloatSamples()
+            val maximumTargetSamples = TARGET_SAMPLE_RATE.toLong() * MAX_RECORDING_SECONDS
+            var idleOutputCycles = 0
 
             var inputFinished = false
             var outputFinished = false
@@ -119,6 +140,7 @@ object AudioFileDecoder {
 
                 when {
                     outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        idleOutputCycles = 0
                         val format = codec.outputFormat
 
                         outputSampleRate = format.getInteger(
@@ -159,6 +181,12 @@ object AudioFileDecoder {
                                 outputChannels,
                                 pcmEncoding
                             )
+                            if (decoded.size.toLong() * TARGET_SAMPLE_RATE / outputSampleRate.toLong() > maximumTargetSamples) {
+                                throw IllegalArgumentException(
+                                    "The recording is longer than 5 minutes. Trim it and try again to keep voice creation within safe memory limits."
+                                )
+                            }
+                            idleOutputCycles = 0
                         }
 
                         if (
@@ -173,7 +201,14 @@ object AudioFileDecoder {
 
                     outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {
                         if (inputFinished) {
-                            // Continue waiting for decoder output.
+                            idleOutputCycles++
+                            if (idleOutputCycles > 500) {
+                                throw IllegalStateException(
+                                    "Audio decoder timed out before finishing the recording."
+                                )
+                            }
+                        } else {
+                            idleOutputCycles = 0
                         }
                     }
                 }
@@ -191,7 +226,7 @@ object AudioFileDecoder {
                 )
             }
 
-            val source = FloatArray(decoded.size) { decoded[it] }
+            val source = decoded.toFloatArray()
 
             return resample(
                 source,
@@ -216,7 +251,7 @@ object AudioFileDecoder {
 
     private fun appendMonoSamples(
         buffer: ByteBuffer,
-        output: ArrayList<Float>,
+        output: FloatSamples,
         channels: Int,
         encoding: Int
     ) {
