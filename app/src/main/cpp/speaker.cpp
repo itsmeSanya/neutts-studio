@@ -152,7 +152,16 @@ int collect_stream_audio(const float *samples, size_t count, void *user) {
         g_cancel_requested.store(true);
         return 0;
     }
-    buffer->samples.insert(buffer->samples.end(), samples, samples + count);
+    try {
+        buffer->samples.insert(buffer->samples.end(), samples, samples + count);
+    } catch (...) {
+        try {
+            g_error = "Not enough memory to collect generated audio.";
+        } catch (...) {
+        }
+        g_cancel_requested.store(true);
+        return 0;
+    }
     return g_cancel_requested.load() ? 0 : 1;
 }
 

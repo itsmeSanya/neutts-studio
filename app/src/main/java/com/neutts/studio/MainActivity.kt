@@ -1082,6 +1082,10 @@ class MainActivity : Activity() {
                     throw IllegalStateException(speaker.lastError())
                 }
                 activeSpeaker = speaker
+                if (cancelGenerationRequested) {
+                    speaker.cancel()
+                    throw java.util.concurrent.CancellationException("Generation cancelled by user.")
+                }
 
                 val audioParts = ArrayList<FloatArray>(chunks.size)
                 var totalSamples = 0
@@ -1106,6 +1110,9 @@ class MainActivity : Activity() {
                         )
                     }
 
+                    if (part.size > Int.MAX_VALUE - totalSamples) {
+                        throw IllegalStateException("Generated audio is too large to process safely. Try a shorter script or smaller chunks.")
+                    }
                     audioParts.add(part)
                     totalSamples += part.size
                     if (cancelGenerationRequested) throw java.util.concurrent.CancellationException("Generation cancelled by user.")
@@ -1188,6 +1195,7 @@ class MainActivity : Activity() {
                 }
 
             } finally {
+                if (activeSpeaker === speaker) activeSpeaker = null
                 try {
                     speaker?.close()
                 } catch (_: Exception) {
