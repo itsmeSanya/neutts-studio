@@ -14,6 +14,8 @@ import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import net.qiujuer.lame.Lame
+import net.qiujuer.lame.LameOutputStream
 
 data class StudioLibraryFile(
     val name: String,
@@ -72,6 +74,33 @@ class StudioLibrary(private val context: Context) {
         } catch (e: Exception) {
             deleteFileUri(uri)
             throw e
+        }
+        return safeName
+    }
+
+    fun saveMp3(samples: FloatArray, requestedName: String, folder: String = "Generated Audios"): String {
+        if (samples.isEmpty()) throw IOException("There is no audio to save.")
+        val safeName = requestedName.replace(Regex("[^A-Za-z0-9._-]"), "_").removeSuffix(".mp3").removeSuffix(".wav").take(70).ifBlank { "NeuTTS-audio" } + "-" + System.currentTimeMillis() + ".mp3"
+        val uri = createFile(safeName, "audio/mpeg", folder)
+        var encoderStream: LameOutputStream? = null
+        try {
+            val output = openOutput(uri).buffered()
+            val encoder = Lame(24000, 1, 24000, 128, Lame.LameModel.MONO, Lame.LameQuality.GOOD)
+            encoderStream = LameOutputStream(encoder, output, 8192)
+            var offset = 0
+            while (offset < samples.size) {
+                val count = minOf(8192, samples.size - offset)
+                val pcm = ShortArray(count) { index -> (samples[offset + index].coerceIn(-1f, 1f) * 32767f).toInt().toShort() }
+                encoderStream.write(pcm, count)
+                offset += count
+            }
+            encoderStream.close()
+            encoderStream = null
+            finishFile(uri)
+        } catch (e: Exception) {
+            try { encoderStream?.close() } catch (_: Exception) {}
+            deleteFileUri(uri)
+            throw IOException("MP3 encoding failed: ${e.message}", e)
         }
         return safeName
     }
@@ -162,6 +191,14 @@ class StudioLibrary(private val context: Context) {
             "id IN ($placeholders)",
             safeIds.map { it.toString() }.toTypedArray()
         )
+    }
+
+    fun renameHistoryFile(oldName: String, newName: String) {
+        db.writableDatabase.update("history", ContentValues().apply { put("file_name", newName) }, "file_name=?", arrayOf(oldName))
+    }
+
+    fun removeHistoryForFile(fileName: String) {
+        db.writableDatabase.delete("history", "file_name=?", arrayOf(fileName))
     }
 
     fun renameFile(file: StudioLibraryFile, requestedName: String): String {

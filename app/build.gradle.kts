@@ -49,4 +49,5 @@ android {
 
 dependencies {
     implementation(files("libs/neutts.aar"))
+    implementation("net.qiujuer.lame:lame:1.0.0")
 }

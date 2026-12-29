@@ -41,6 +41,8 @@ class MainActivity : Activity() {
         private const val REQUEST_IMPORT_AUDIO = 1003
         private const val REQUEST_IMPORT_VOICE_BUNDLE = 1004
         private const val REQUEST_EXPORT_VOICE_BUNDLE = 1005
+        private const val REQUEST_EXPORT_MODEL = 1006
+        private const val REQUEST_EXPORT_HISTORY_AUDIO = 1007
     }
 
     private val bg = Color.rgb(13, 17, 27)
@@ -54,6 +56,7 @@ class MainActivity : Activity() {
     private lateinit var modelStatus: TextView
     private lateinit var voiceSpinner: Spinner
     private lateinit var audioVoiceSpinner: Spinner
+    private lateinit var outputFormatSpinner: Spinner
     private lateinit var generateButton: TextView
     private lateinit var outputStatus: TextView
     private lateinit var playButton: TextView
@@ -73,6 +76,9 @@ class MainActivity : Activity() {
     private val selectedFileUris = linkedSetOf<String>()
     private val selectedHistoryIds = linkedSetOf<Long>()
     @Volatile private var generatedAudioFileName: String? = null
+    private var pendingModelExportFile: File? = null
+    private var pendingHistoryExportUri: Uri? = null
+    private var showPageAction: ((Int) -> Unit)? = null
 
     private lateinit var customVoiceNameInput: EditText
     private lateinit var customTranscriptInput: EditText
@@ -893,6 +899,7 @@ class MainActivity : Activity() {
 
         val selectedVoice = audioVoiceSpinner.selectedItem?.toString()
             ?: ""
+        val selectedOutputFormat = outputFormatSpinner.selectedItem?.toString() ?: "WAV"
 
         val transcript = transcriptForVoice(selectedVoice)
 
@@ -995,7 +1002,11 @@ class MainActivity : Activity() {
                 }
 
                 val savedAudioName = try {
-                    studioLibrary.saveWav(samples, "NeuTTS-$selectedVoice")
+                    if (selectedOutputFormat.equals("MP3", ignoreCase = true)) {
+                        studioLibrary.saveMp3(samples, "NeuTTS-$selectedVoice")
+                    } else {
+                        studioLibrary.saveWav(samples, "NeuTTS-$selectedVoice")
+                    }
                 } catch (_: Exception) {
                     null
                 }
@@ -1251,38 +1262,31 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun exportWav() {
+    private fun saveGeneratedAudio() {
         val samples = generatedAudio
-        if (samples == null || samples.isEmpty()) {
-            Toast.makeText(this, "Generate speech before saving.", Toast.LENGTH_SHORT).show()
-            return
-        }
+        if (samples == null || samples.isEmpty()) { Toast.makeText(this, "Generate or load audio before saving.", Toast.LENGTH_SHORT).show(); return }
+        val format = outputFormatSpinner.selectedItem?.toString() ?: "WAV"
+        val extension = if (format.equals("MP3", ignoreCase = true)) ".mp3" else ".wav"
         val existing = generatedAudioFileName
-        if (existing != null) {
+        if (existing != null && existing.endsWith(extension, ignoreCase = true)) {
             outputStatus.text = "Already saved in NeuTTS Studio/Generated Audios/$existing"
-            refreshHistory()
-            refreshLibraryFiles()
-            Toast.makeText(this, "This generated audio is already saved in your NeuTTS Studio library.", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "This audio is already saved in the selected format.", Toast.LENGTH_LONG).show()
             return
         }
         val voice = audioVoiceSpinner.selectedItem?.toString() ?: "NeuTTS"
         val script = textInput.text.toString().trim()
         Thread {
             try {
-                val name = studioLibrary.saveWav(samples, "NeuTTS-$voice")
+                val name = if (extension == ".mp3") studioLibrary.saveMp3(samples, "NeuTTS-$voice") else studioLibrary.saveWav(samples, "NeuTTS-$voice")
                 studioLibrary.record("Audio", voice, script, name)
                 generatedAudioFileName = name
                 runOnUiThread {
                     outputStatus.text = "Saved: NeuTTS Studio/Generated Audios/$name"
                     refreshHistory()
-                    refreshLibraryFiles()
-                    Toast.makeText(this, "WAV saved to NeuTTS Studio/Generated Audios.", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, "$format saved to NeuTTS Studio/Generated Audios.", Toast.LENGTH_LONG).show()
                 }
             } catch (e: Exception) {
-                runOnUiThread {
-                    outputStatus.text = "Save failed: ${e.message}"
-                    Toast.makeText(this, "Could not save WAV: ${e.message}", Toast.LENGTH_LONG).show()
-                }
+                runOnUiThread { outputStatus.text = "Save failed: ${e.message}"; Toast.makeText(this, "Could not save $format: ${e.message}", Toast.LENGTH_LONG).show() }
             }
         }.start()
     }
@@ -1411,8 +1415,151 @@ class MainActivity : Activity() {
             val samples = generatedAudio ?: return
             writeWav(uri, samples)
         }
+        if (requestCode == REQUEST_EXPORT_MODEL) {
+            val destination = data.data ?: return
+            val source = pendingModelExportFile
+            pendingModelExportFile = null
+            if (source != null) copyFileToUri(source, destination, "Model exported successfully.")
+        }
+        if (requestCode == REQUEST_EXPORT_HISTORY_AUDIO) {
+            val destination = data.data ?: return
+            val source = pendingHistoryExportUri
+            pendingHistoryExportUri = null
+            if (source != null) copyUriToUri(source, destination, "Audio exported successfully.")
+        }
     }
 
+    private fun copyFileToUri(source: File, destination: Uri, successMessage: String) {
+        Thread { try {
+            contentResolver.openOutputStream(destination).use { output ->
+                if (output == null) throw IOException("Could not open destination file.")
+                source.inputStream().buffered().use { input -> input.copyTo(output) }
+            }
+            runOnUiThread { Toast.makeText(this, successMessage, Toast.LENGTH_LONG).show() }
+        } catch (e: Exception) { runOnUiThread { Toast.makeText(this, "Export failed: ${e.message}", Toast.LENGTH_LONG).show() } } }.start()
+    }
+
+    private fun copyUriToUri(source: Uri, destination: Uri, successMessage: String) {
+        Thread { try {
+            contentResolver.openInputStream(source).use { input ->
+                if (input == null) throw IOException("Could not read the saved audio.")
+                contentResolver.openOutputStream(destination).use { output ->
+                    if (output == null) throw IOException("Could not open destination file.")
+                    input.copyTo(output)
+                }
+            }
+            runOnUiThread { Toast.makeText(this, successMessage, Toast.LENGTH_LONG).show() }
+        } catch (e: Exception) { runOnUiThread { Toast.makeText(this, "Export failed: ${e.message}", Toast.LENGTH_LONG).show() } } }.start()
+    }
+
+    private fun exportPrivateFile(file: File) {
+        if (!file.isFile) { Toast.makeText(this, "This file is no longer available.", Toast.LENGTH_SHORT).show(); return }
+        pendingModelExportFile = file
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "*/*"; putExtra(Intent.EXTRA_TITLE, file.name) }
+        try { startActivityForResult(intent, REQUEST_EXPORT_MODEL) } catch (e: Exception) { pendingModelExportFile = null; Toast.makeText(this, "Could not open export location: ${e.message}", Toast.LENGTH_LONG).show() }
+    }
+
+    private fun sharePrivateModel(file: File) {
+        if (!file.isFile) { Toast.makeText(this, "This file is no longer available.", Toast.LENGTH_SHORT).show(); return }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) { exportPrivateFile(file); Toast.makeText(this, "Choose a destination; direct sharing is supported on Android 10 and newer.", Toast.LENGTH_LONG).show(); return }
+        Thread {
+            var sharedUri: Uri? = null
+            try {
+                val values = ContentValues().apply { put(MediaStore.MediaColumns.DISPLAY_NAME, file.name); put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream"); put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/NeuTTS Studio") }
+                sharedUri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: throw IOException("Could not prepare the model in Downloads.")
+                contentResolver.openOutputStream(sharedUri).use { output -> if (output == null) throw IOException("Could not write the model copy."); file.inputStream().buffered().use { it.copyTo(output) } }
+                val readyUri = sharedUri
+                runOnUiThread { val send = Intent(Intent.ACTION_SEND).apply { type = "application/octet-stream"; putExtra(Intent.EXTRA_STREAM, readyUri); addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION) }; startActivity(Intent.createChooser(send, "Share ${file.name}")) }
+            } catch (e: Exception) { sharedUri?.let { try { contentResolver.delete(it, null, null) } catch (_: Exception) {} }; runOnUiThread { Toast.makeText(this, "Share failed: ${e.message}", Toast.LENGTH_LONG).show() } }
+        }.start()
+    }
+
+    private fun renamePrivateVoice(file: File) {
+        val input = EditText(this).apply { setText(file.name); setTextColor(white); setPadding(dp(12), dp(10), dp(12), dp(10)) }
+        AlertDialog.Builder(this).setTitle("Rename voice").setView(input).setNegativeButton("Cancel", null)
+            .setPositiveButton("Save") { _, _ -> try {
+                var newName = input.text.toString().trim().replace(Regex("[^A-Za-z0-9._-]"), "_")
+                if (!newName.endsWith(".mtv", ignoreCase = true)) newName += ".mtv"
+                if (newName == ".mtv") throw IOException("Enter a valid voice name.")
+                val target = File(modelFolder, newName)
+                if (target.exists()) throw IOException("A voice with that name already exists.")
+                val transcript = File(modelFolder, file.name + ".transcript")
+                val transcriptTarget = File(modelFolder, newName + ".transcript")
+                if (transcriptTarget.exists()) throw IOException("A transcript with that name already exists.")
+                if (!file.renameTo(target)) throw IOException("Android could not rename this voice file.")
+                if (transcript.isFile && !transcript.renameTo(transcriptTarget)) { target.renameTo(file); throw IOException("Could not rename the transcript; the original voice name was restored.") }
+                studioLibrary.renameHistoryFile(file.name, newName)
+                refreshModelStatus(); refreshLibraryFiles(); refreshHistory()
+                Toast.makeText(this, "Voice renamed to $newName", Toast.LENGTH_LONG).show()
+            } catch (e: Exception) { Toast.makeText(this, "Rename failed: ${e.message}", Toast.LENGTH_LONG).show() } }.show()
+    }
+
+    private fun confirmDeletePrivateResource(file: File, isVoice: Boolean) {
+        if (isGenerating || isCreatingVoice) { Toast.makeText(this, "Wait until the current voice or audio task finishes.", Toast.LENGTH_LONG).show(); return }
+        val message = if (isVoice) "Delete ${file.name} and its matching transcript? This removes it from the app voice library." else "Delete ${file.name}? The app will need this model again for offline generation."
+        AlertDialog.Builder(this).setTitle("Delete resource?").setMessage(message).setNegativeButton("Cancel", null)
+            .setPositiveButton("Delete") { _, _ -> try {
+                if (!file.delete()) throw IOException("Android could not delete this file.")
+                if (isVoice) File(modelFolder, file.name + ".transcript").delete()
+                studioLibrary.removeHistoryForFile(file.name)
+                selectedFileUris.clear(); refreshModelStatus(); refreshLibraryFiles(); refreshHistory()
+                Toast.makeText(this, "${file.name} deleted.", Toast.LENGTH_LONG).show()
+            } catch (e: Exception) { Toast.makeText(this, "Delete failed: ${e.message}", Toast.LENGTH_LONG).show() } }.show()
+    }
+
+    private fun selectVoiceForBundleAction(file: File) {
+        val names = (0 until voiceSpinner.count).map { voiceSpinner.getItemAtPosition(it).toString() }
+        val index = names.indexOf(file.name)
+        if (index < 0) { Toast.makeText(this, "Voice is not currently loaded.", Toast.LENGTH_LONG).show(); return }
+        voiceSpinner.setSelection(index)
+    }
+
+    private fun playHistoryEntry(entry: StudioHistoryEntry) {
+        val uri = entry.fileUri
+        if (entry.kind != "Audio" || uri == null) { Toast.makeText(this, "This history item has no playable audio file.", Toast.LENGTH_LONG).show(); return }
+        outputStatus.text = "Loading saved audio…"
+        Thread { try {
+            val samples = AudioFileDecoder.decode(this, uri)
+            if (samples.isEmpty()) throw IOException("The saved audio contains no samples.")
+            runOnUiThread {
+                stopPlayback(); generatedAudio = samples; generatedAudioFileName = entry.fileName
+                pendingPlaybackStartSample = 0; playbackBaseSamples = 0
+                playbackSeekBar.progress = 0; playbackSeekBar.isEnabled = true
+                playbackTimeLabel.text = "00:00 / " + formatPlaybackTime(samples.size)
+                playButton.isEnabled = true; playButton.alpha = 1f; exportButton.isEnabled = true; exportButton.alpha = 1f
+                playButton.text = "▶     Play saved audio"; outputStatus.text = "Loaded from History: ${entry.fileName}"
+                outputFormatSpinner.setSelection(if (entry.fileName.endsWith(".mp3", true)) 1 else 0)
+                showPageAction?.invoke(1); playGeneratedAudio()
+            }
+        } catch (e: Exception) { runOnUiThread { outputStatus.text = "Could not play saved audio: ${e.message}"; Toast.makeText(this, "History playback failed: ${e.message}", Toast.LENGTH_LONG).show() } } }.start()
+    }
+
+    private fun shareHistoryEntry(entry: StudioHistoryEntry) {
+        if (entry.kind == "Voice") { val voice = File(modelFolder, entry.fileName); if (voice.isFile) { selectVoiceForBundleAction(voice); shareSelectedVoiceBundle() } else Toast.makeText(this, "The voice is no longer loaded in the app.", Toast.LENGTH_LONG).show(); return }
+        val uri = entry.fileUri ?: return
+        try { val send = Intent(Intent.ACTION_SEND).apply { type = entry.mimeType ?: "audio/wav"; putExtra(Intent.EXTRA_STREAM, uri); addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION) }; startActivity(Intent.createChooser(send, "Share ${entry.fileName}")) }
+        catch (e: Exception) { Toast.makeText(this, "Share failed: ${e.message}", Toast.LENGTH_LONG).show() }
+    }
+
+    private fun exportHistoryEntry(entry: StudioHistoryEntry) {
+        if (entry.kind == "Voice") { val voice = File(modelFolder, entry.fileName); if (voice.isFile) { selectVoiceForBundleAction(voice); exportSelectedVoiceBundle() } else Toast.makeText(this, "The voice is no longer loaded in the app.", Toast.LENGTH_LONG).show(); return }
+        val uri = entry.fileUri ?: return
+        pendingHistoryExportUri = uri
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = entry.mimeType ?: "audio/wav"; putExtra(Intent.EXTRA_TITLE, entry.fileName) }
+        try { startActivityForResult(intent, REQUEST_EXPORT_HISTORY_AUDIO) } catch (e: Exception) { pendingHistoryExportUri = null; Toast.makeText(this, "Could not open export location: ${e.message}", Toast.LENGTH_LONG).show() }
+    }
+
+    private fun renameHistoryEntry(entry: StudioHistoryEntry) {
+        val uri = entry.fileUri ?: return
+        val input = EditText(this).apply { setText(entry.fileName); setTextColor(white); setPadding(dp(12), dp(10), dp(12), dp(10)) }
+        AlertDialog.Builder(this).setTitle("Rename generated audio").setView(input).setNegativeButton("Cancel", null)
+            .setPositiveButton("Save") { _, _ -> try {
+                val item = StudioLibraryFile(entry.fileName, "Generated Audios", entry.mimeType ?: "audio/wav", "", uri)
+                val newName = studioLibrary.renameFile(item, input.text.toString())
+                if (generatedAudioFileName == entry.fileName) generatedAudioFileName = newName
+                refreshHistory(); Toast.makeText(this, "Audio renamed to $newName", Toast.LENGTH_LONG).show()
+            } catch (e: Exception) { Toast.makeText(this, "Rename failed: ${e.message}", Toast.LENGTH_LONG).show() } }.show()
+    }
     private fun openLibraryFile(uri: Uri, mimeType: String) {
         try {
             startActivity(Intent(Intent.ACTION_VIEW).apply {
@@ -1430,45 +1577,38 @@ class MainActivity : Activity() {
         try {
             val entries = studioLibrary.historyEntries()
             historyCountLabel.text = "${entries.size} history item(s) • ${selectedHistoryIds.size} selected"
-            if (entries.isEmpty()) {
-                historyListContainer.addView(label("No activity yet. Generated audio and created voices will appear here.", 12f, muted))
-                return
-            }
+            if (entries.isEmpty()) { historyListContainer.addView(label("No activity yet. Generated audio and created voices will appear here.", 12f, muted)); return }
             entries.forEach { entry ->
-                val row = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(8), dp(9), dp(8), dp(9))
-                    background = rounded(card, 12)
-                }
+                val row = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(9), dp(9), dp(9), dp(9)); background = rounded(card, 12) }
+                val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
                 val check = CheckBox(this).apply {
-                    isChecked = selectedHistoryIds.contains(entry.id)
-                    buttonTintList = android.content.res.ColorStateList.valueOf(accent)
-                    setOnCheckedChangeListener { _, checked ->
-                        if (checked) selectedHistoryIds.add(entry.id) else selectedHistoryIds.remove(entry.id)
-                        historyCountLabel.text = "${entries.size} history item(s) • ${selectedHistoryIds.size} selected"
-                    }
+                    isChecked = selectedHistoryIds.contains(entry.id); buttonTintList = android.content.res.ColorStateList.valueOf(accent)
+                    setOnCheckedChangeListener { _, checked -> if (checked) selectedHistoryIds.add(entry.id) else selectedHistoryIds.remove(entry.id); historyCountLabel.text = "${entries.size} history item(s) • ${selectedHistoryIds.size} selected" }
                 }
-                row.addView(check)
-                val info = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    setPadding(dp(5), 0, 0, 0)
-                    setOnClickListener {
-                        val file = entry.fileUri
-                        if (file != null) openLibraryFile(file, entry.mimeType ?: "audio/wav")
-                        else Toast.makeText(this@MainActivity, "The original file is no longer in the NeuTTS Studio folder.", Toast.LENGTH_LONG).show()
-                    }
-                }
+                top.addView(check)
+                val info = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(5), 0, 0, 0); setOnClickListener {
+                    val file = entry.fileUri
+                    if (file != null) openLibraryFile(file, entry.mimeType ?: "application/octet-stream") else Toast.makeText(this@MainActivity, "The original file is no longer in the NeuTTS Studio folder.", Toast.LENGTH_LONG).show()
+                } }
                 info.addView(label("${entry.kind} • ${entry.title}", 13f, white, true))
                 info.addView(label(if (entry.fileUri != null) entry.fileName else "${entry.fileName} • file missing", 11f, if (entry.fileUri != null) muted else Color.rgb(255, 170, 120)))
                 info.addView(label(entry.dateLabel, 10f, muted))
                 if (entry.details.isNotBlank()) info.addView(label(entry.details.take(180), 10f, muted))
-                row.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
+                top.addView(info, LinearLayout.LayoutParams(0, -2, 1f)); row.addView(top)
+                if (entry.fileUri != null) {
+                    val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+                    fun actionButton(text: String, action: () -> Unit) = TextView(this).apply { this.text = text; textSize = 10f; gravity = Gravity.CENTER; setTextColor(white); setPadding(dp(7), dp(8), dp(7), dp(8)); background = rounded(Color.rgb(45, 54, 75), 8); setOnClickListener { action() } }
+                    if (entry.kind == "Audio") {
+                        actions.addView(actionButton("▶ Play") { playHistoryEntry(entry) }, LinearLayout.LayoutParams(0, dp(36), 1f))
+                        actions.addView(actionButton("Rename") { renameHistoryEntry(entry) }, LinearLayout.LayoutParams(0, dp(36), 1f).apply { leftMargin = dp(4) })
+                    }
+                    actions.addView(actionButton("Export") { exportHistoryEntry(entry) }, LinearLayout.LayoutParams(0, dp(36), 1f).apply { leftMargin = dp(4) })
+                    actions.addView(actionButton("Share") { shareHistoryEntry(entry) }, LinearLayout.LayoutParams(0, dp(36), 1f).apply { leftMargin = dp(4) })
+                    row.addView(actions)
+                }
                 historyListContainer.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(7) })
             }
-        } catch (e: Exception) {
-            historyCountLabel.text = "History error: ${e.message}"
-        }
+        } catch (e: Exception) { historyCountLabel.text = "History error: ${e.message}" }
     }
 
     private fun selectAllHistory() {
@@ -1581,104 +1721,46 @@ class MainActivity : Activity() {
         if (!::fileListContainer.isInitialized) return
         fileListContainer.removeAllViews()
         try {
-            val voices = modelFolder.listFiles()
-                ?.filter { it.isFile && it.name.lowercase().endsWith(".mtv") }
-                ?.sortedBy { it.name.lowercase() }
-                ?: emptyList()
-            val modelFiles = modelFolder.listFiles()
-                ?.filter { it.isFile && it.name.lowercase().endsWith(".gguf") }
-                ?.sortedBy { it.name.lowercase() }
-                ?: emptyList()
+            val voices = modelFolder.listFiles()?.filter { it.isFile && it.name.lowercase().endsWith(".mtv") }?.sortedBy { it.name.lowercase() } ?: emptyList()
+            val modelFiles = modelFolder.listFiles()?.filter { it.isFile && it.name.lowercase().endsWith(".gguf") }?.sortedBy { it.name.lowercase() } ?: emptyList()
             val engineDataFolder = File(modelFolder, "neutts-data")
-            val engineDataFiles = if (engineDataFolder.isDirectory) {
-                engineDataFolder.walkTopDown().filter { it.isFile }.toList()
-            } else {
-                emptyList()
+            val engineDataFiles = if (engineDataFolder.isDirectory) engineDataFolder.walkTopDown().filter { it.isFile }.toList() else emptyList()
+            fileCountLabel.text = "${voices.size + modelFiles.size + engineDataFiles.size} resource file(s) • ${voices.size} voice(s) • ${modelFiles.size} model(s)"
+            fun addHeading(title: String, subtitle: String) { val h = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(2), dp(13), dp(2), dp(7)) }; h.addView(label(title, 15f, white, true)); h.addView(label(subtitle, 10f, muted)); fileListContainer.addView(h) }
+            fun addResource(name: String, detail: String) { val row = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(11), dp(11), dp(11), dp(11)); background = rounded(card, 12) }; row.addView(label(name, 12f, white, true)); row.addView(label(detail, 10f, muted)); fileListContainer.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) }) }
+            fun addManagedResource(file: File, detail: String, isVoice: Boolean) {
+                val row = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(11), dp(11), dp(11), dp(11)); background = rounded(card, 12) }
+                row.addView(label(file.name, 12f, white, true)); row.addView(label(detail, 10f, muted))
+                val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+                fun action(text: String, callback: () -> Unit) = TextView(this).apply { this.text = text; textSize = 10f; gravity = Gravity.CENTER; setTextColor(white); setPadding(dp(6), dp(8), dp(6), dp(8)); background = rounded(Color.rgb(45, 54, 75), 8); setOnClickListener { callback() } }
+                if (isVoice) actions.addView(action("Rename") { renamePrivateVoice(file) }, LinearLayout.LayoutParams(0, dp(36), 1f))
+                actions.addView(action("Export") { if (isVoice) { selectVoiceForBundleAction(file); exportSelectedVoiceBundle() } else exportPrivateFile(file) }, LinearLayout.LayoutParams(0, dp(36), 1f).apply { leftMargin = dp(4) })
+                actions.addView(action("Share") { if (isVoice) { selectVoiceForBundleAction(file); shareSelectedVoiceBundle() } else sharePrivateModel(file) }, LinearLayout.LayoutParams(0, dp(36), 1f).apply { leftMargin = dp(4) })
+                actions.addView(action("Delete") { confirmDeletePrivateResource(file, isVoice) }, LinearLayout.LayoutParams(0, dp(36), 1f).apply { leftMargin = dp(4) })
+                addSpace(row, 8); row.addView(actions); fileListContainer.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
             }
-
-            val total = voices.size + modelFiles.size + engineDataFiles.size
-            fileCountLabel.text = "${total} resource file(s) • ${voices.size} voice(s) • ${modelFiles.size} model(s)"
-
-            fun addHeading(title: String, subtitle: String) {
-                val heading = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    setPadding(dp(2), dp(13), dp(2), dp(7))
-                }
-                heading.addView(label(title, 15f, white, true))
-                heading.addView(label(subtitle, 10f, muted))
-                fileListContainer.addView(heading)
+            addHeading("Created & loaded voices", "Rename, export, share or delete voice bundles")
+            if (voices.isEmpty()) addResource("No voices loaded", "Import a voice bundle or create a custom voice.") else voices.forEach { voice ->
+                val transcript = File(modelFolder, voice.name + ".transcript")
+                val size = if (voice.length() >= 1048576L) "%.1f MB".format(voice.length() / 1048576f) else "${(voice.length() / 1024L).coerceAtLeast(1L)} KB"
+                addManagedResource(voice, "${if (transcript.isFile) "Transcript available" else "Transcript missing"} • $size • App voice library", true)
             }
-
-            fun addResource(name: String, detail: String) {
-                val row = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(11), dp(11), dp(11), dp(11))
-                    background = rounded(card, 12)
-                }
-                val info = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-                info.addView(label(name, 12f, white, true))
-                info.addView(label(detail, 10f, muted))
-                row.addView(info, LinearLayout.LayoutParams(-1, -2))
-                fileListContainer.addView(row, LinearLayout.LayoutParams(-1, -2).apply {
-                    bottomMargin = dp(6)
-                })
+            addHeading("AI models", "Export, share or delete model files; keep their original filenames")
+            if (modelFiles.isEmpty()) addResource("No GGUF model files found", "Import the backbone, decoder, and voice encoder models.") else modelFiles.forEach { model ->
+                val size = if (model.length() >= 1048576L) "%.1f MB".format(model.length() / 1048576f) else "${(model.length() / 1024L).coerceAtLeast(1L)} KB"
+                addManagedResource(model, "Available • $size • Required filename protected", false)
             }
-
-            addHeading("Created & loaded voices", "Every .mtv voice currently available to the app")
-            if (voices.isEmpty()) {
-                addResource("No voices loaded", "Import a voice bundle or create a custom voice.")
-            } else {
-                voices.forEach { voice ->
-                    val transcript = File(modelFolder, voice.name + ".transcript")
-                    val size = if (voice.length() >= 1048576L) {
-                        "%.1f MB".format(voice.length() / 1048576f)
-                    } else {
-                        "${(voice.length() / 1024L).coerceAtLeast(1L)} KB"
-                    }
-                    addResource(
-                        voice.name,
-                        "${if (transcript.isFile) "Transcript available" else "Transcript missing"} • $size • App voice library"
-                    )
-                }
-            }
-
-            addHeading("AI models", "Model files stored privately for offline CPU inference")
-            if (modelFiles.isEmpty()) {
-                addResource("No GGUF model files found", "Import the backbone, decoder, and voice encoder models.")
-            } else {
-                modelFiles.forEach { model ->
-                    val size = if (model.length() >= 1048576L) {
-                        "%.1f MB".format(model.length() / 1048576f)
-                    } else {
-                        "${(model.length() / 1024L).coerceAtLeast(1L)} KB"
-                    }
-                    addResource(model.name, "Available • $size")
-                }
-            }
-
             addHeading("NeuTTS engine data", "Runtime assets required by the offline engine")
-            if (!engineDataFolder.isDirectory || engineDataFiles.isEmpty()) {
-                addResource("Engine data not found", "Restart the app to prepare bundled engine data.")
-            } else {
+            if (!engineDataFolder.isDirectory || engineDataFiles.isEmpty()) addResource("Engine data not found", "Restart the app to prepare bundled engine data.") else {
                 val engineSize = "%.1f".format(engineDataFiles.sumOf { it.length() } / 1048576f)
-                addResource(
-                    "neutts-data/",
-                    "${engineDataFiles.size} supporting file(s) • $engineSize MB • Available"
-                )
+                addResource("neutts-data/", "${engineDataFiles.size} supporting file(s) • $engineSize MB • Available")
                 engineDataFiles.forEach { dataFile ->
                     val relative = dataFile.relativeTo(engineDataFolder).invariantSeparatorsPath
-                    val size = if (dataFile.length() >= 1048576L) {
-                        "%.1f MB".format(dataFile.length() / 1048576f)
-                    } else {
-                        "${(dataFile.length() / 1024L).coerceAtLeast(1L)} KB"
-                    }
+                    val size = if (dataFile.length() >= 1048576L) "%.1f MB".format(dataFile.length() / 1048576f) else "${(dataFile.length() / 1024L).coerceAtLeast(1L)} KB"
                     addResource(relative, size)
                 }
             }
-        } catch (e: Exception) {
-            fileCountLabel.text = "Library error: ${e.message}"
-        }
+        } catch (e: Exception) { fileCountLabel.text = "Library error: ${e.message}" }
     }
 
     override fun onDestroy() {
@@ -1756,6 +1838,7 @@ class MainActivity : Activity() {
         addSpace(content, 16)
         pages.forEach { content.addView(it) }
         showPage(1)
+        showPageAction = { index -> showPage(index) }
         addSpace(audioPage, 12)
 
         content.addView(
@@ -2043,8 +2126,15 @@ class MainActivity : Activity() {
             "Customize your output"
         )
 
-        val speedRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+        audioPage.addView(label("Output format", 13f, white, true))
+        addSpace(audioPage, 6)
+        outputFormatSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, listOf("WAV", "MP3"))
+            setPadding(dp(10), dp(5), dp(10), dp(5)); background = rounded(card, 12)
+        }
+        audioPage.addView(outputFormatSpinner, LinearLayout.LayoutParams(-1, dp(48)))
+        addSpace(audioPage, 16)
+        val speedRow = LinearLayout(this).apply {            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
 
@@ -2269,7 +2359,7 @@ class MainActivity : Activity() {
         addSpace(outputCard, 12)
 
         exportButton = TextView(this).apply {
-            text = "↓     Export WAV"
+            text = "↓     Save generated audio (WAV / MP3)"
             textSize = 14f
             gravity = Gravity.CENTER
             setTextColor(muted)
@@ -2279,7 +2369,7 @@ class MainActivity : Activity() {
             alpha = 0.5f
 
             setOnClickListener {
-                exportWav()
+                saveGeneratedAudio()
             }
         }
 
