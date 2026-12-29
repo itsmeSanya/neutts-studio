@@ -4,6 +4,8 @@ import android.app.Activity
 import android.os.Bundle
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.content.ContentValues
 import android.graphics.Color
 import android.graphics.Typeface
@@ -50,6 +52,7 @@ class MainActivity : Activity() {
     private lateinit var charCount: TextView
     private lateinit var modelStatus: TextView
     private lateinit var voiceSpinner: Spinner
+    private lateinit var audioVoiceSpinner: Spinner
     private lateinit var generateButton: TextView
     private lateinit var outputStatus: TextView
     private lateinit var playButton: TextView
@@ -59,6 +62,8 @@ class MainActivity : Activity() {
     private lateinit var progressLabel: TextView
     private lateinit var pauseButton: TextView
     private lateinit var stopButton: TextView
+    private lateinit var playbackSeekBar: SeekBar
+    private lateinit var playbackTimeLabel: TextView
     private lateinit var historyTextView: TextView
     private lateinit var studioLibrary: StudioLibrary
     private lateinit var fileListContainer: LinearLayout
@@ -74,10 +79,40 @@ class MainActivity : Activity() {
     @Volatile private var audioTrack: AudioTrack? = null
     @Volatile private var playbackStopRequested = false
     @Volatile private var playbackPaused = false
+    @Volatile private var playbackBaseSamples = 0
+    @Volatile private var playbackSession = 0
+    private var pendingPlaybackStartSample = 0
+    private var userSeekingPlayback = false
+    private val playbackHandler = Handler(Looper.getMainLooper())
     private var playbackThread: Thread? = null
     private var isGenerating = false
     private var isCreatingVoice = false
     private var playbackSpeed = 1.0f
+
+    private val playbackUiUpdater = object : Runnable {
+        override fun run() {
+            if (!::playbackSeekBar.isInitialized || !::playbackTimeLabel.isInitialized) return
+            val total = generatedAudio?.size ?: 0
+            if (total <= 0) return
+            val track = audioTrack
+            val current = (playbackBaseSamples.toLong() + (track?.playbackHeadPosition?.toLong() ?: 0L))
+                .coerceIn(0L, total.toLong()).toInt()
+            if (!userSeekingPlayback) {
+                playbackSeekBar.progress = (current.toLong() * playbackSeekBar.max / total).toInt()
+                playbackTimeLabel.text = formatPlaybackTime(current) + " / " + formatPlaybackTime(total)
+            }
+            if (track != null && !playbackStopRequested) playbackHandler.postDelayed(this, 200)
+        }
+    }
+
+    private fun formatPlaybackTime(samples: Int): String {
+        val secondsTotal = samples.coerceAtLeast(0) / SAMPLE_RATE
+        val hours = secondsTotal / 3600
+        val minutes = (secondsTotal % 3600) / 60
+        val seconds = secondsTotal % 60
+        return if (hours > 0) "%d:%02d:%02d".format(hours, minutes, seconds)
+        else "%02d:%02d".format(minutes, seconds)
+    }
 
     private val modelFolder: File
         get() = File(filesDir, "neutts-models")
@@ -550,11 +585,14 @@ class MainActivity : Activity() {
             voices
         }
 
-        voiceSpinner.adapter = ArrayAdapter(
-            this,
-            android.R.layout.simple_spinner_dropdown_item,
-            voiceNames
-        )
+        fun updateVoicePicker(picker: Spinner) {
+            val previous = picker.selectedItem?.toString()
+            picker.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, voiceNames)
+            val index = voiceNames.indexOf(previous)
+            if (index >= 0) picker.setSelection(index)
+        }
+        updateVoicePicker(voiceSpinner)
+        if (::audioVoiceSpinner.isInitialized) updateVoicePicker(audioVoiceSpinner)
     }
 
     private fun validateModels(): String? {
@@ -848,7 +886,7 @@ class MainActivity : Activity() {
             return
         }
 
-        val selectedVoice = voiceSpinner.selectedItem?.toString()
+        val selectedVoice = audioVoiceSpinner.selectedItem?.toString()
             ?: ""
 
         val transcript = transcriptForVoice(selectedVoice)
@@ -886,6 +924,7 @@ class MainActivity : Activity() {
         generatedAudio = null
         playButton.isEnabled = false
         exportButton.isEnabled = false
+        if (::playbackSeekBar.isInitialized) playbackSeekBar.isEnabled = false
         pauseButton.isEnabled = false
         stopButton.isEnabled = false
         playButton.alpha = 0.5f
@@ -960,6 +999,15 @@ class MainActivity : Activity() {
 
                 runOnUiThread {
                     generatedAudio = samples
+                    pendingPlaybackStartSample = 0
+                    playbackBaseSamples = 0
+                    if (::playbackSeekBar.isInitialized) {
+                        playbackSeekBar.progress = 0
+                        playbackSeekBar.isEnabled = true
+                    }
+                    if (::playbackTimeLabel.isInitialized) {
+                        playbackTimeLabel.text = "00:00 / " + formatPlaybackTime(samples.size)
+                    }
                     if (::historyTextView.isInitialized) historyTextView.text = studioLibrary.historyText()
                     outputStatus.text =
                         "Speech generated successfully. " +
@@ -1010,7 +1058,9 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    private fun stopPlayback() {
+    private fun stopPlayback(resetPosition: Boolean = true) {
+        playbackSession++
+        playbackHandler.removeCallbacks(playbackUiUpdater)
         playbackStopRequested = true
         playbackPaused = false
         val track = audioTrack
@@ -1022,7 +1072,18 @@ class MainActivity : Activity() {
             track?.release()
         } catch (_: Exception) {
         }
+        if (resetPosition) {
+            pendingPlaybackStartSample = 0
+            playbackBaseSamples = 0
+        }
         runOnUiThread {
+            if (resetPosition) {
+                if (::playbackSeekBar.isInitialized) playbackSeekBar.progress = 0
+                if (::playbackTimeLabel.isInitialized) {
+                    val total = generatedAudio?.size ?: 0
+                    playbackTimeLabel.text = "00:00 / " + formatPlaybackTime(total)
+                }
+            }
             if (::pauseButton.isInitialized) {
                 pauseButton.text = "Ⅱ     Pause"
                 pauseButton.isEnabled = false
@@ -1061,9 +1122,13 @@ class MainActivity : Activity() {
             return
         }
 
-        stopPlayback()
+        stopPlayback(resetPosition = false)
         playbackStopRequested = false
         playbackPaused = false
+        val startOffset = pendingPlaybackStartSample.coerceIn(0, samples.size - 1)
+        pendingPlaybackStartSample = startOffset
+        playbackBaseSamples = startOffset
+        val session = playbackSession
 
         try {
             val format = AudioFormat.Builder()
@@ -1108,12 +1173,14 @@ class MainActivity : Activity() {
             pauseButton.alpha = 1f
             stopButton.alpha = 1f
             outputStatus.text = "Playing generated audio…"
+            playbackHandler.removeCallbacks(playbackUiUpdater)
+            playbackHandler.post(playbackUiUpdater)
 
             playbackThread = Thread {
                 try {
-                    var offset = 0
+                    var offset = startOffset
                     val blockSize = 4096
-                    while (offset < samples.size && !playbackStopRequested) {
+                    while (offset < samples.size && !playbackStopRequested && session == playbackSession) {
                         val activeTrack = audioTrack ?: break
                         val count = minOf(blockSize, samples.size - offset)
                         val written = activeTrack.write(
@@ -1132,28 +1199,32 @@ class MainActivity : Activity() {
                         }
                     }
 
-                    if (!playbackStopRequested) {
+                    if (!playbackStopRequested && session == playbackSession) {
                         val activeTrack = audioTrack
                         if (activeTrack != null) {
-                            while (!playbackStopRequested &&
-                                activeTrack.playbackHeadPosition.toLong() < samples.size.toLong()
+                            while (!playbackStopRequested && session == playbackSession &&
+                                activeTrack.playbackHeadPosition.toLong() < (samples.size - startOffset).toLong()
                             ) {
                                 Thread.sleep(40)
                             }
                         }
                     }
 
-                    if (!playbackStopRequested) {
+                    if (!playbackStopRequested && session == playbackSession) {
                         runOnUiThread {
                             outputStatus.text = "Playback finished."
                             playButton.text = "▶     Play generated audio"
+                            pendingPlaybackStartSample = 0
+                            playbackBaseSamples = samples.size
+                            playbackSeekBar.progress = playbackSeekBar.max
+                            playbackTimeLabel.text = formatPlaybackTime(samples.size) + " / " + formatPlaybackTime(samples.size)
                         }
-                        stopPlayback()
+                        stopPlayback(resetPosition = false)
                     }
                 } catch (e: Exception) {
-                    if (!playbackStopRequested) {
+                    if (!playbackStopRequested && session == playbackSession) {
                         runOnUiThread {
-                            outputStatus.text = "Playback error: ${e.message}"
+                            outputStatus.text = "Playback error: " + e.message
                             Toast.makeText(
                                 this,
                                 "Playback error: ${e.message}",
@@ -1461,6 +1532,23 @@ class MainActivity : Activity() {
             setSingleLine(false)
         }
 
+        section(
+            audioPage,
+            "Voice for speech generation",
+            "Choose the voice that will read your script"
+        )
+        audioVoiceSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@MainActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                listOf("No voice imported")
+            )
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = rounded(card, 12)
+        }
+        audioPage.addView(audioVoiceSpinner, LinearLayout.LayoutParams(-1, dp(52)))
+        addSpace(audioPage, 18)
+
         textCard.addView(textInput)
         addSpace(textCard, 10)
 
@@ -1527,8 +1615,8 @@ class MainActivity : Activity() {
 
         section(
             voicePage,
-            "Voice selection",
-            "Choose an imported or custom voice for your speech"
+            "Voice file selection",
+            "Choose which voice bundle to export or share"
         )
 
         voiceSpinner = Spinner(this).apply {
@@ -1812,6 +1900,55 @@ class MainActivity : Activity() {
         }
 
         outputCard.addView(playButton)
+        addSpace(outputCard, 6)
+
+        playbackTimeLabel = label("00:00 / 00:00", 11f, muted).apply {
+            gravity = Gravity.CENTER
+        }
+        outputCard.addView(playbackTimeLabel)
+        addSpace(outputCard, 2)
+
+        playbackSeekBar = SeekBar(this).apply {
+            max = 1000
+            progress = 0
+            isEnabled = false
+            progressTintList = android.content.res.ColorStateList.valueOf(accent)
+            thumbTintList = android.content.res.ColorStateList.valueOf(white)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (!fromUser) return
+                    val total = generatedAudio?.size ?: 0
+                    if (total > 0) {
+                        val target = (total.toLong() * progress / maxOf(1, max)).toInt()
+                        playbackTimeLabel.text = formatPlaybackTime(target) + " / " + formatPlaybackTime(total)
+                    }
+                }
+
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {
+                    userSeekingPlayback = true
+                }
+
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                    userSeekingPlayback = false
+                    val samples = generatedAudio ?: return
+                    if (samples.isEmpty()) return
+                    val finalProgress = seekBar?.progress ?: return
+                    val maxProgress = seekBar.max
+                    val target = (samples.size.toLong() * finalProgress / maxOf(1, maxProgress)).toInt()
+                        .coerceIn(0, samples.size - 1)
+                    pendingPlaybackStartSample = target
+                    if (audioTrack != null) {
+                        playGeneratedAudio()
+                    } else {
+                        playbackBaseSamples = target
+                        playbackSeekBar.progress = finalProgress
+                        playbackTimeLabel.text = formatPlaybackTime(target) + " / " + formatPlaybackTime(samples.size)
+                        outputStatus.text = "Ready to play from " + formatPlaybackTime(target) + "."
+                    }
+                }
+            })
+        }
+        outputCard.addView(playbackSeekBar)
         addSpace(outputCard, 8)
 
         val playbackControls = LinearLayout(this).apply {
