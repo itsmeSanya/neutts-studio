@@ -208,7 +208,7 @@ class StudioLibrary(private val context: Context) {
             collection,
             projection,
             "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?",
-            arrayOf("NeuTTS Studio/%"),
+            arrayOf("Documents/NeuTTS Studio/%"),
             "${MediaStore.MediaColumns.DATE_ADDED} DESC"
         )?.use { cursor ->
             val idCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
@@ -219,7 +219,7 @@ class StudioLibrary(private val context: Context) {
             while (cursor.moveToNext()) {
                 val name = cursor.getString(nameCol) ?: continue
                 if (name == ".nomedia") continue
-                val folder = (cursor.getString(pathCol) ?: "").removePrefix("NeuTTS Studio/").trimEnd('/')
+                val folder = (cursor.getString(pathCol) ?: "").removePrefix("Documents/NeuTTS Studio/").trimEnd('/')
                 val id = cursor.getLong(idCol)
                 val size = cursor.getLong(sizeCol)
                 val sizeText = if (size >= 1048576) "${"%.1f".format(size / 1048576f)} MB" else "${(size / 1024).coerceAtLeast(1)} KB"
@@ -242,11 +242,11 @@ class StudioLibrary(private val context: Context) {
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, name)
                 put(MediaStore.MediaColumns.MIME_TYPE, mime)
-                put(MediaStore.MediaColumns.RELATIVE_PATH, "NeuTTS Studio/$folder/")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "Documents/NeuTTS Studio/$folder/")
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
             return context.contentResolver.insert(MediaStore.Files.getContentUri("external"), values)
-                ?: throw IOException("Could not create Internal Storage/NeuTTS Studio/$folder.")
+                ?: throw IOException("Could not create Internal Storage/Documents/NeuTTS Studio/$folder.")
         }
         val root = File(context.getExternalFilesDir(null), "NeuTTS Studio/$folder")
         if (!root.exists() && !root.mkdirs()) throw IOException("Could not create storage folder.")
