@@ -1,6 +1,7 @@
 package com.neutts.studio
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.os.Bundle
 import android.os.Build
 import android.os.Environment
@@ -64,10 +65,14 @@ class MainActivity : Activity() {
     private lateinit var stopButton: TextView
     private lateinit var playbackSeekBar: SeekBar
     private lateinit var playbackTimeLabel: TextView
-    private lateinit var historyTextView: TextView
     private lateinit var studioLibrary: StudioLibrary
+    private lateinit var historyListContainer: LinearLayout
+    private lateinit var historyCountLabel: TextView
     private lateinit var fileListContainer: LinearLayout
     private lateinit var fileCountLabel: TextView
+    private val selectedFileUris = linkedSetOf<String>()
+    private val selectedHistoryIds = linkedSetOf<Long>()
+    @Volatile private var generatedAudioFileName: String? = null
 
     private lateinit var customVoiceNameInput: EditText
     private lateinit var customTranscriptInput: EditText
@@ -764,7 +769,7 @@ class MainActivity : Activity() {
                 }
 
                 runOnUiThread {
-                    if (::historyTextView.isInitialized) historyTextView.text = studioLibrary.historyText()
+                    refreshHistory()
                     refreshModelStatus()
                     recordingStatus.text =
                         "Custom voice created: $outputName"
@@ -922,6 +927,7 @@ class MainActivity : Activity() {
         progressLabel.text = "Preparing ${chunks.size} sections…"
         generationProgress.progress = 0
         generatedAudio = null
+        generatedAudioFileName = null
         playButton.isEnabled = false
         exportButton.isEnabled = false
         if (::playbackSeekBar.isInitialized) playbackSeekBar.isEnabled = false
@@ -993,6 +999,7 @@ class MainActivity : Activity() {
                 } catch (_: Exception) {
                     null
                 }
+                generatedAudioFileName = savedAudioName
                 if (savedAudioName != null) {
                     studioLibrary.record("Audio", selectedVoice, script, savedAudioName)
                 }
@@ -1245,25 +1252,39 @@ class MainActivity : Activity() {
     }
 
     private fun exportWav() {
-        if (generatedAudio == null) {
-            Toast.makeText(
-                this,
-                "Generate speech before exporting.",
-                Toast.LENGTH_SHORT
-            ).show()
+        val samples = generatedAudio
+        if (samples == null || samples.isEmpty()) {
+            Toast.makeText(this, "Generate speech before saving.", Toast.LENGTH_SHORT).show()
             return
         }
-
-        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "audio/wav"
-            putExtra(
-                Intent.EXTRA_TITLE,
-                "NeuTTS-generated-audio.wav"
-            )
+        val existing = generatedAudioFileName
+        if (existing != null) {
+            outputStatus.text = "Already saved in NeuTTS Studio/Generated Audios/$existing"
+            refreshHistory()
+            refreshLibraryFiles()
+            Toast.makeText(this, "This generated audio is already saved in your NeuTTS Studio library.", Toast.LENGTH_LONG).show()
+            return
         }
-
-        startActivityForResult(intent, REQUEST_EXPORT)
+        val voice = audioVoiceSpinner.selectedItem?.toString() ?: "NeuTTS"
+        val script = textInput.text.toString().trim()
+        Thread {
+            try {
+                val name = studioLibrary.saveWav(samples, "NeuTTS-$voice")
+                studioLibrary.record("Audio", voice, script, name)
+                generatedAudioFileName = name
+                runOnUiThread {
+                    outputStatus.text = "Saved: NeuTTS Studio/Generated Audios/$name"
+                    refreshHistory()
+                    refreshLibraryFiles()
+                    Toast.makeText(this, "WAV saved to NeuTTS Studio/Generated Audios.", Toast.LENGTH_LONG).show()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    outputStatus.text = "Save failed: ${e.message}"
+                    Toast.makeText(this, "Could not save WAV: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
     }
 
     private fun writeIntLE(
@@ -1392,26 +1413,206 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun openLibraryFile(uri: Uri, mimeType: String) {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mimeType)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            })
+        } catch (_: Exception) {
+            Toast.makeText(this, "No compatible app can open this file.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun refreshHistory() {
+        if (!::historyListContainer.isInitialized) return
+        historyListContainer.removeAllViews()
+        try {
+            val entries = studioLibrary.historyEntries()
+            historyCountLabel.text = "${entries.size} history item(s) • ${selectedHistoryIds.size} selected"
+            if (entries.isEmpty()) {
+                historyListContainer.addView(label("No activity yet. Generated audio and created voices will appear here.", 12f, muted))
+                return
+            }
+            entries.forEach { entry ->
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(8), dp(9), dp(8), dp(9))
+                    background = rounded(card, 12)
+                }
+                val check = CheckBox(this).apply {
+                    isChecked = selectedHistoryIds.contains(entry.id)
+                    buttonTintList = android.content.res.ColorStateList.valueOf(accent)
+                    setOnCheckedChangeListener { _, checked ->
+                        if (checked) selectedHistoryIds.add(entry.id) else selectedHistoryIds.remove(entry.id)
+                        historyCountLabel.text = "${entries.size} history item(s) • ${selectedHistoryIds.size} selected"
+                    }
+                }
+                row.addView(check)
+                val info = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(5), 0, 0, 0)
+                    setOnClickListener {
+                        val file = entry.fileUri
+                        if (file != null) openLibraryFile(file, entry.mimeType ?: "audio/wav")
+                        else Toast.makeText(this@MainActivity, "The original file is no longer in the NeuTTS Studio folder.", Toast.LENGTH_LONG).show()
+                    }
+                }
+                info.addView(label("${entry.kind} • ${entry.title}", 13f, white, true))
+                info.addView(label(if (entry.fileUri != null) entry.fileName else "${entry.fileName} • file missing", 11f, if (entry.fileUri != null) muted else Color.rgb(255, 170, 120)))
+                info.addView(label(entry.dateLabel, 10f, muted))
+                if (entry.details.isNotBlank()) info.addView(label(entry.details.take(180), 10f, muted))
+                row.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
+                historyListContainer.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(7) })
+            }
+        } catch (e: Exception) {
+            historyCountLabel.text = "History error: ${e.message}"
+        }
+    }
+
+    private fun selectAllHistory() {
+        selectedHistoryIds.clear()
+        selectedHistoryIds.addAll(studioLibrary.historyEntries().map { it.id })
+        refreshHistory()
+    }
+
+    private fun deleteSelectedHistory() {
+        if (selectedHistoryIds.isEmpty()) {
+            Toast.makeText(this, "Select at least one history item.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val ids = selectedHistoryIds.toSet()
+        AlertDialog.Builder(this)
+            .setTitle("Delete selected history?")
+            .setMessage("This deletes the selected history entries and their matching files from NeuTTS Studio storage.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Delete") { _, _ ->
+                try {
+                    studioLibrary.deleteHistoryEntries(ids, deleteFiles = true)
+                    selectedHistoryIds.clear()
+                    refreshHistory()
+                    refreshLibraryFiles()
+                    Toast.makeText(this, "Selected history and files deleted.", Toast.LENGTH_SHORT).show()
+                } catch (e: Exception) {
+                    Toast.makeText(this, "Delete failed: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }.show()
+    }
+
+    private fun confirmClearHistory() {
+        AlertDialog.Builder(this)
+            .setTitle("Clear history records?")
+            .setMessage("This clears the History list only. Your audio and voice files in Internal Storage/NeuTTS Studio will remain untouched.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Clear history") { _, _ ->
+                studioLibrary.clearHistory()
+                selectedHistoryIds.clear()
+                refreshHistory()
+                Toast.makeText(this, "History records cleared. Files were kept.", Toast.LENGTH_LONG).show()
+            }.show()
+    }
+
+    private fun selectAllFiles() {
+        selectedFileUris.clear()
+        selectedFileUris.addAll(studioLibrary.listFiles().map { it.uri.toString() })
+        refreshLibraryFiles()
+    }
+
+    private fun renameSelectedFile() {
+        if (selectedFileUris.size != 1) {
+            Toast.makeText(this, "Select exactly one file to rename.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val item = studioLibrary.listFiles().firstOrNull { selectedFileUris.contains(it.uri.toString()) }
+        if (item == null) {
+            Toast.makeText(this, "Selected file is no longer available.", Toast.LENGTH_SHORT).show()
+            refreshLibraryFiles()
+            return
+        }
+        val input = EditText(this).apply {
+            setText(item.name)
+            setTextColor(white)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Rename file")
+            .setView(input)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Save") { _, _ ->
+                try {
+                    val newName = studioLibrary.renameFile(item, input.text.toString())
+                    selectedFileUris.clear()
+                    refreshLibraryFiles()
+                    refreshHistory()
+                    Toast.makeText(this, "Renamed to $newName", Toast.LENGTH_SHORT).show()
+                } catch (e: Exception) {
+                    Toast.makeText(this, "Rename failed: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }.show()
+    }
+
+    private fun confirmDeleteSelectedFiles() {
+        if (selectedFileUris.isEmpty()) {
+            Toast.makeText(this, "Select one or more files first.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val selected = selectedFileUris.toSet()
+        AlertDialog.Builder(this)
+            .setTitle("Delete selected files?")
+            .setMessage("The selected files will be permanently deleted. Matching history entries will also be removed.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Delete") { _, _ ->
+                try {
+                    val files = studioLibrary.listFiles().filter { selected.contains(it.uri.toString()) }
+                    files.forEach { studioLibrary.deleteFile(it) }
+                    selectedFileUris.clear()
+                    selectedHistoryIds.clear()
+                    refreshLibraryFiles()
+                    refreshHistory()
+                    Toast.makeText(this, "${files.size} file(s) deleted.", Toast.LENGTH_SHORT).show()
+                } catch (e: Exception) {
+                    Toast.makeText(this, "Delete failed: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }.show()
+    }
+
     private fun refreshLibraryFiles() {
         if (!::fileListContainer.isInitialized) return
         fileListContainer.removeAllViews()
         try {
             val files = studioLibrary.listFiles()
-            fileCountLabel.text = "${files.size} file(s) in NeuTTS Studio"
+            fileCountLabel.text = "${files.size} file(s) • ${selectedFileUris.size} selected"
             if (files.isEmpty()) fileListContainer.addView(label("No files yet. Generated audio and created voices will appear here.", 12f, muted))
             files.forEach { item ->
                 val row = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(11), dp(12), dp(11)); background = rounded(card, 12)
-                    setOnClickListener {
-                        try { startActivity(Intent(Intent.ACTION_VIEW).apply { setDataAndType(item.uri, item.mimeType); addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION) }) }
-                        catch (_: Exception) { Toast.makeText(this@MainActivity, "No app can open this file.", Toast.LENGTH_SHORT).show() }
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(8), dp(8), dp(8), dp(8))
+                    background = rounded(card, 12)
+                }
+                val check = CheckBox(this).apply {
+                    isChecked = selectedFileUris.contains(item.uri.toString())
+                    buttonTintList = android.content.res.ColorStateList.valueOf(accent)
+                    setOnCheckedChangeListener { _, checked ->
+                        if (checked) selectedFileUris.add(item.uri.toString()) else selectedFileUris.remove(item.uri.toString())
+                        fileCountLabel.text = "${files.size} file(s) • ${selectedFileUris.size} selected"
                     }
                 }
-                row.addView(label(item.name, 13f, white, true))
-                row.addView(label("${item.folder}  •  ${item.sizeLabel}", 11f, muted))
-                fileListContainer.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+                row.addView(check)
+                val info = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(5), 0, 0, 0)
+                    setOnClickListener { openLibraryFile(item.uri, item.mimeType) }
+                }
+                info.addView(label(item.name, 12f, white, true))
+                info.addView(label("${item.folder} • ${item.sizeLabel}", 10f, muted))
+                row.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
+                fileListContainer.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(7) })
             }
-        } catch (e: Exception) { fileCountLabel.text = "Library error: ${e.message}" }
+        } catch (e: Exception) {
+            fileCountLabel.text = "Library error: ${e.message}"
+        }
     }
 
     override fun onDestroy() {
@@ -2026,10 +2227,29 @@ class MainActivity : Activity() {
             background = rounded(card, 18)
         }
         historyCard.addView(label("Creation and generation history", 17f, white, true))
-        addSpace(historyCard, 8)
-        historyTextView = label(studioLibrary.historyText(), 12f, muted)
-        historyCard.addView(historyTextView)
+        addSpace(historyCard, 5)
+        historyCountLabel = label("Loading history…", 11f, muted)
+        historyCard.addView(historyCountLabel)
+        addSpace(historyCard, 10)
+        val historyActions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        fun historyAction(text: String, action: () -> Unit) = TextView(this).apply {
+            this.text = text
+            textSize = 11f
+            gravity = Gravity.CENTER
+            setTextColor(white)
+            setPadding(dp(7), dp(11), dp(7), dp(11))
+            background = rounded(Color.rgb(45, 54, 75), 10)
+            setOnClickListener { action() }
+        }
+        historyActions.addView(historyAction("Select all") { selectAllHistory() }, LinearLayout.LayoutParams(0, dp(42), 1f))
+        historyActions.addView(historyAction("Delete selected") { deleteSelectedHistory() }, LinearLayout.LayoutParams(0, dp(42), 1f).apply { leftMargin = dp(5) })
+        historyActions.addView(historyAction("Clear records") { confirmClearHistory() }, LinearLayout.LayoutParams(0, dp(42), 1f).apply { leftMargin = dp(5) })
+        historyCard.addView(historyActions)
+        addSpace(historyCard, 10)
+        historyListContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        historyCard.addView(historyListContainer)
         historyPage.addView(historyCard)
+        refreshHistory()
 
         addSpace(content, 25)
 
@@ -2042,15 +2262,25 @@ class MainActivity : Activity() {
         footer.gravity = Gravity.CENTER
         historyPage.addView(footer)
 
-        section(filesPage, "NeuTTS Studio storage", "Shared Internal Storage library")
+        section(filesPage, "NeuTTS Studio storage", "Internal Storage/NeuTTS Studio")
         fileCountLabel = label("Loading files…", 12f, muted)
         filesPage.addView(fileCountLabel)
         addSpace(filesPage, 10)
-        val refreshFilesButton = TextView(this).apply {
-            text = "↻     Refresh files"; buttonStyle(this)
-            setOnClickListener { refreshLibraryFiles() }
+        val fileActions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        fun fileAction(text: String, action: () -> Unit) = TextView(this).apply {
+            this.text = text
+            textSize = 11f
+            gravity = Gravity.CENTER
+            setTextColor(white)
+            setPadding(dp(7), dp(11), dp(7), dp(11))
+            background = rounded(Color.rgb(45, 54, 75), 10)
+            setOnClickListener { action() }
         }
-        filesPage.addView(refreshFilesButton, LinearLayout.LayoutParams(-1, dp(46)))
+        fileActions.addView(fileAction("Refresh") { refreshLibraryFiles() }, LinearLayout.LayoutParams(0, dp(42), 1f))
+        fileActions.addView(fileAction("Select all") { selectAllFiles() }, LinearLayout.LayoutParams(0, dp(42), 1f).apply { leftMargin = dp(5) })
+        fileActions.addView(fileAction("Rename one") { renameSelectedFile() }, LinearLayout.LayoutParams(0, dp(42), 1f).apply { leftMargin = dp(5) })
+        fileActions.addView(fileAction("Delete selected") { confirmDeleteSelectedFiles() }, LinearLayout.LayoutParams(0, dp(42), 1f).apply { leftMargin = dp(5) })
+        filesPage.addView(fileActions)
         addSpace(filesPage, 12)
         fileListContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         filesPage.addView(fileListContainer)

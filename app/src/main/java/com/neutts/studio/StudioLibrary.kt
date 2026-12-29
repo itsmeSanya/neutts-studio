@@ -11,6 +11,9 @@ import java.io.DataOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 data class StudioLibraryFile(
     val name: String,
@@ -19,6 +22,20 @@ data class StudioLibraryFile(
     val sizeLabel: String,
     val uri: Uri
 )
+
+data class StudioHistoryEntry(
+    val id: Long,
+    val kind: String,
+    val title: String,
+    val details: String,
+    val fileName: String,
+    val createdAt: Long,
+    val fileUri: Uri?,
+    val mimeType: String?
+) {
+    val dateLabel: String
+        get() = SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()).format(Date(createdAt))
+}
 
 class StudioLibrary(private val context: Context) {
     companion object {
@@ -33,12 +50,7 @@ class StudioLibrary(private val context: Context) {
         override fun onUpgrade(database: SQLiteDatabase, oldVersion: Int, newVersion: Int) {}
     }
 
-    // MediaStore creates each shared folder automatically when its first real file is saved.
-    // Do not insert placeholder files during startup: some Android/OEM MediaStore providers
-    // reject those inserts and can crash the entire app before its UI is displayed.
-    fun ensureFolders() {
-        // Intentionally no-op. Folder creation is deferred until saveWav/saveVoice.
-    }
+    fun ensureFolders() {}
 
     fun saveWav(samples: FloatArray, requestedName: String, folder: String = "Generated Audios"): String {
         if (samples.isEmpty()) throw IOException("There is no audio to save.")
@@ -57,7 +69,10 @@ class StudioLibrary(private val context: Context) {
                 }
             }
             finishFile(uri)
-        } catch (e: Exception) { deleteFile(uri); throw e }
+        } catch (e: Exception) {
+            deleteFileUri(uri)
+            throw e
+        }
         return safeName
     }
 
@@ -71,35 +86,131 @@ class StudioLibrary(private val context: Context) {
 
     private fun copyFile(source: File, name: String, mime: String, folder: String) {
         val uri = createFile(name, mime, folder)
-        try { openOutput(uri).use { output -> source.inputStream().use { it.copyTo(output) } }; finishFile(uri) }
-        catch (e: Exception) { deleteFile(uri); throw e }
+        try {
+            openOutput(uri).use { output -> source.inputStream().use { it.copyTo(output) } }
+            finishFile(uri)
+        } catch (e: Exception) {
+            deleteFileUri(uri)
+            throw e
+        }
     }
 
     fun record(kind: String, title: String, details: String, fileName: String) {
         val values = ContentValues().apply {
-            put("kind", kind); put("title", title); put("details", details)
-            put("file_name", fileName); put("created_at", System.currentTimeMillis())
+            put("kind", kind)
+            put("title", title)
+            put("details", details)
+            put("file_name", fileName)
+            put("created_at", System.currentTimeMillis())
         }
         db.writableDatabase.insert("history", null, values)
     }
 
-    fun historyText(): String {
-        val lines = mutableListOf<String>()
-        db.readableDatabase.rawQuery("SELECT kind,title,file_name,created_at FROM history ORDER BY created_at DESC LIMIT 100", null).use { cursor ->
+    fun historyEntries(): List<StudioHistoryEntry> {
+        val filesByName = listFiles().associateBy { it.name }
+        val result = mutableListOf<StudioHistoryEntry>()
+        db.readableDatabase.rawQuery(
+            "SELECT id,kind,title,details,file_name,created_at FROM history ORDER BY created_at DESC",
+            null
+        ).use { cursor ->
             while (cursor.moveToNext()) {
-                val date = java.text.SimpleDateFormat("dd MMM yyyy, hh:mm a", java.util.Locale.getDefault()).format(java.util.Date(cursor.getLong(3)))
-                lines.add("• ${cursor.getString(0)} — ${cursor.getString(1)}\n  ${cursor.getString(2)}  •  $date")
+                val fileName = cursor.getString(4)
+                val file = filesByName[fileName]
+                result.add(
+                    StudioHistoryEntry(
+                        cursor.getLong(0),
+                        cursor.getString(1),
+                        cursor.getString(2),
+                        cursor.getString(3),
+                        fileName,
+                        cursor.getLong(5),
+                        file?.uri,
+                        file?.mimeType
+                    )
+                )
             }
         }
-        return if (lines.isEmpty()) "No activity yet." else lines.joinToString("\n\n")
+        return result
+    }
+
+    fun historyText(): String = historyEntries().take(100).joinToString("\n\n") {
+        "• ${it.kind} — ${it.title}\n  ${it.fileName}  •  ${it.dateLabel}"
+    }.ifBlank { "No activity yet." }
+
+    fun clearHistory() {
+        db.writableDatabase.delete("history", null, null)
+    }
+
+    fun deleteHistoryEntries(ids: Set<Long>, deleteFiles: Boolean) {
+        if (ids.isEmpty()) return
+        val safeIds = ids.filter { it > 0L }.distinct()
+        if (safeIds.isEmpty()) return
+        val placeholders = safeIds.joinToString(",") { "?" }
+        if (deleteFiles) {
+            val names = mutableListOf<String>()
+            db.readableDatabase.rawQuery(
+                "SELECT file_name FROM history WHERE id IN ($placeholders)",
+                safeIds.map { it.toString() }.toTypedArray()
+            ).use { cursor ->
+                while (cursor.moveToNext()) names.add(cursor.getString(0))
+            }
+            val nameSet = names.toSet()
+            listFiles().filter { nameSet.contains(it.name) }.forEach { deleteFileUri(it.uri) }
+        }
+        db.writableDatabase.delete(
+            "history",
+            "id IN ($placeholders)",
+            safeIds.map { it.toString() }.toTypedArray()
+        )
+    }
+
+    fun renameFile(file: StudioLibraryFile, requestedName: String): String {
+        var newName = requestedName.trim().replace(Regex("[\\\\/:*?\"<>|]"), "_")
+        if (newName.isBlank() || newName == "." || newName == "..") throw IOException("Enter a valid file name.")
+        if (!newName.contains('.') && file.name.contains('.')) newName += "." + file.name.substringAfterLast('.')
+        if (newName == file.name) return newName
+        if (listFiles().any { it.name.equals(newName, ignoreCase = true) && it.uri != file.uri }) {
+            throw IOException("A file with that name already exists in the NeuTTS Studio library.")
+        }
+        val updated = context.contentResolver.update(
+            file.uri,
+            ContentValues().apply { put(MediaStore.MediaColumns.DISPLAY_NAME, newName) },
+            null,
+            null
+        )
+        if (updated <= 0) throw IOException("Android could not rename this file.")
+        val values = ContentValues().apply { put("file_name", newName) }
+        db.writableDatabase.update("history", values, "file_name=?", arrayOf(file.name))
+        return newName
+    }
+
+    fun deleteFile(file: StudioLibraryFile): Boolean {
+        val deleted = context.contentResolver.delete(file.uri, null, null)
+        if (deleted > 0) {
+            db.writableDatabase.delete("history", "file_name=?", arrayOf(file.name))
+            return true
+        }
+        return false
     }
 
     fun listFiles(): List<StudioLibraryFile> {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return emptyList()
         val result = mutableListOf<StudioLibraryFile>()
         val collection = MediaStore.Files.getContentUri("external")
-        val projection = arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.MIME_TYPE, MediaStore.MediaColumns.SIZE, MediaStore.MediaColumns.RELATIVE_PATH)
-        context.contentResolver.query(collection, projection, "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?", arrayOf("NeuTTS Studio/%"), "${MediaStore.MediaColumns.DATE_ADDED} DESC")?.use { cursor ->
+        val projection = arrayOf(
+            MediaStore.MediaColumns._ID,
+            MediaStore.MediaColumns.DISPLAY_NAME,
+            MediaStore.MediaColumns.MIME_TYPE,
+            MediaStore.MediaColumns.SIZE,
+            MediaStore.MediaColumns.RELATIVE_PATH
+        )
+        context.contentResolver.query(
+            collection,
+            projection,
+            "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?",
+            arrayOf("NeuTTS Studio/%"),
+            "${MediaStore.MediaColumns.DATE_ADDED} DESC"
+        )?.use { cursor ->
             val idCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
             val nameCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
             val mimeCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.MIME_TYPE)
@@ -109,9 +220,18 @@ class StudioLibrary(private val context: Context) {
                 val name = cursor.getString(nameCol) ?: continue
                 if (name == ".nomedia") continue
                 val folder = (cursor.getString(pathCol) ?: "").removePrefix("NeuTTS Studio/").trimEnd('/')
-                val id = cursor.getLong(idCol); val size = cursor.getLong(sizeCol)
+                val id = cursor.getLong(idCol)
+                val size = cursor.getLong(sizeCol)
                 val sizeText = if (size >= 1048576) "${"%.1f".format(size / 1048576f)} MB" else "${(size / 1024).coerceAtLeast(1)} KB"
-                result.add(StudioLibraryFile(name, folder, cursor.getString(mimeCol) ?: "application/octet-stream", sizeText, Uri.withAppendedPath(collection, id.toString())))
+                result.add(
+                    StudioLibraryFile(
+                        name,
+                        folder,
+                        cursor.getString(mimeCol) ?: "application/octet-stream",
+                        sizeText,
+                        Uri.withAppendedPath(collection, id.toString())
+                    )
+                )
             }
         }
         return result
@@ -120,8 +240,10 @@ class StudioLibrary(private val context: Context) {
     private fun createFile(name: String, mime: String, folder: String): Uri {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, name); put(MediaStore.MediaColumns.MIME_TYPE, mime)
-                put(MediaStore.MediaColumns.RELATIVE_PATH, "NeuTTS Studio/$folder/"); put(MediaStore.MediaColumns.IS_PENDING, 1)
+                put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "NeuTTS Studio/$folder/")
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
             return context.contentResolver.insert(MediaStore.Files.getContentUri("external"), values)
                 ?: throw IOException("Could not create Internal Storage/NeuTTS Studio/$folder.")
@@ -136,18 +258,31 @@ class StudioLibrary(private val context: Context) {
         else context.contentResolver.openOutputStream(uri) ?: throw IOException("Could not open output file.")
 
     private fun finishFile(uri: Uri) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && uri.scheme != "file")
-            context.contentResolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && uri.scheme != "file") {
+            val updated = context.contentResolver.update(
+                uri,
+                ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
+                null,
+                null
+            )
+            if (updated <= 0) throw IOException("Android could not finish saving the file.")
+        }
     }
 
-    private fun deleteFile(uri: Uri) {
-        if (uri.scheme == "file") File(uri.path ?: return).delete() else context.contentResolver.delete(uri, null, null)
+    private fun deleteFileUri(uri: Uri) {
+        if (uri.scheme == "file") File(uri.path ?: return).delete()
+        else context.contentResolver.delete(uri, null, null)
     }
 
     private fun writeIntLE(out: DataOutputStream, value: Int) {
-        out.writeByte(value and 255); out.writeByte((value shr 8) and 255); out.writeByte((value shr 16) and 255); out.writeByte((value shr 24) and 255)
+        out.writeByte(value and 255)
+        out.writeByte((value shr 8) and 255)
+        out.writeByte((value shr 16) and 255)
+        out.writeByte((value shr 24) and 255)
     }
+
     private fun writeShortLE(out: DataOutputStream, value: Int) {
-        out.writeByte(value and 255); out.writeByte((value shr 8) and 255)
+        out.writeByte(value and 255)
+        out.writeByte((value shr 8) and 255)
     }
 }
