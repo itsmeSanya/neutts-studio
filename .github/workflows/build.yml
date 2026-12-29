@@ -37,15 +37,15 @@ jobs:
 
       - name: Install Android SDK packages
         run: |
-          sdkmanager "platforms;android-35" \
-            "build-tools;35.0.0" \
-            "ndk;28.2.13676358" \
+          sdkmanager "platforms;android-35" \\
+            "build-tools;35.0.0" \\
+            "ndk;28.2.13676358" \\
             "cmake;3.22.1"
 
       - name: Download Gradle 8.9
         run: |
-          curl -fL --retry 5 --retry-delay 10 \
-            https://services.gradle.org/distributions/gradle-8.9-bin.zip \
+          curl -fL --retry 5 --retry-delay 10 \\
+            https://services.gradle.org/distributions/gradle-8.9-bin.zip \\
             -o gradle.zip
           unzip -q gradle.zip
           echo "$PWD/gradle-8.9/bin" >> "$GITHUB_PATH"
@@ -54,15 +54,23 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh run download "${{ github.event.workflow_run.id }}" \
-            --repo "$GITHUB_REPOSITORY" \
-            --name NeuTTS-Android-Engine \
+          gh run download "${{ github.event.workflow_run.id }}" \\
+            --repo "$GITHUB_REPOSITORY" \\
+            --name NeuTTS-Android-Engine \\
             --dir engine-dist
 
       - name: Prepare NeuTTS Android package
         run: |
           mkdir -p app/libs
           cp engine-dist/neutts.aar app/libs/neutts.aar
+
+      # Keep the Android debug signing key stable across fresh GitHub runners.
+      # This lets users install future APKs as updates instead of uninstalling.
+      - name: Restore persistent debug signing key
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: neutts-studio-debug-signing-v1
 
       - name: Build APK
         run: gradle --no-daemon assembleDebug
