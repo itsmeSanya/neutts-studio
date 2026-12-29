@@ -24,7 +24,6 @@ class StudioLibrary(private val context: Context) {
     companion object {
         private const val DB_NAME = "neutts-studio-history.db"
         private const val DB_VERSION = 1
-        private val FOLDERS = listOf("Voice Bundles", "Created Voices", "Generated Audios", "Imported Audios", "History")
     }
 
     private val db = object : SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
@@ -34,21 +33,11 @@ class StudioLibrary(private val context: Context) {
         override fun onUpgrade(database: SQLiteDatabase, oldVersion: Int, newVersion: Int) {}
     }
 
+    // MediaStore creates each shared folder automatically when its first real file is saved.
+    // Do not insert placeholder files during startup: some Android/OEM MediaStore providers
+    // reject those inserts and can crash the entire app before its UI is displayed.
     fun ensureFolders() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
-        FOLDERS.forEach { folder ->
-            val values = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, ".nomedia")
-                put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
-                put(MediaStore.MediaColumns.RELATIVE_PATH, "NeuTTS Studio/$folder/")
-                put(MediaStore.MediaColumns.IS_PENDING, 1)
-            }
-            val uri = context.contentResolver.insert(MediaStore.Files.getContentUri("external"), values) ?: return@forEach
-            try {
-                openOutput(uri).use { }
-                finishFile(uri)
-            } catch (_: Exception) { deleteFile(uri) }
-        }
+        // Intentionally no-op. Folder creation is deferred until saveWav/saveVoice.
     }
 
     fun saveWav(samples: FloatArray, requestedName: String, folder: String = "Generated Audios"): String {
