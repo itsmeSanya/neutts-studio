@@ -47,7 +47,31 @@ android {
     }
 }
 
+val lameAar by configurations.creating {
+    isTransitive = false
+}
+
 dependencies {
     implementation(files("libs/neutts.aar"))
-    implementation("net.qiujuer.lame:lame:1.0.0")
+    add(lameAar.name, "net.qiujuer.lame:lame:1.0.0")
+}
+
+val extractLameNative by tasks.registering(Sync::class) {
+    val aar = lameAar.singleFile
+    from(zipTree(aar)) {
+        include("jni/arm64-v8a/libmp3lame-lib.so")
+        eachFile {
+            path = name
+        }
+        includeEmptyDirs = false
+    }
+    into(layout.buildDirectory.dir("generated/lameJniLibs/arm64-v8a"))
+}
+
+android.sourceSets.getByName("main").jniLibs.srcDir(
+    layout.buildDirectory.dir("generated/lameJniLibs")
+)
+
+tasks.named("preBuild").configure {
+    dependsOn(extractLameNative)
 }
