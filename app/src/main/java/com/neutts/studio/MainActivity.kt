@@ -28,6 +28,7 @@ class MainActivity : Activity() {
         private const val SAMPLE_RATE = 24000
         private const val REQUEST_IMPORT = 1001
         private const val REQUEST_EXPORT = 1002
+        private const val REQUEST_IMPORT_AUDIO = 1003
     }
 
     private val bg = Color.rgb(13, 17, 27)
@@ -46,9 +47,16 @@ class MainActivity : Activity() {
     private lateinit var exportButton: TextView
     private lateinit var speedLabel: TextView
 
+    private lateinit var customVoiceNameInput: EditText
+    private lateinit var customTranscriptInput: EditText
+    private lateinit var recordingStatus: TextView
+    private lateinit var createVoiceButton: TextView
+
+    private var selectedRecordingUri: Uri? = null
     private var generatedAudio: FloatArray? = null
     private var audioTrack: AudioTrack? = null
     private var isGenerating = false
+    private var isCreatingVoice = false
     private var playbackSpeed = 1.0f
 
     private val modelFolder: File
@@ -106,6 +114,28 @@ class MainActivity : Activity() {
         view.gravity = Gravity.CENTER
         view.setPadding(dp(14), dp(14), dp(14), dp(14))
         view.background = rounded(accent, 12)
+    }
+
+    private fun createInput(
+        hintText: String,
+        multiline: Boolean = false
+    ): EditText {
+        return EditText(this).apply {
+            hint = hintText
+            setHintTextColor(Color.rgb(105, 115, 137))
+            setTextColor(white)
+            textSize = 14f
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            background = rounded(Color.rgb(17, 23, 36), 12)
+            if (multiline) {
+                gravity = Gravity.TOP
+                minLines = 3
+                maxLines = 7
+                setSingleLine(false)
+            } else {
+                setSingleLine(true)
+            }
+        }
     }
 
     private fun copyAssetFolder(
@@ -214,6 +244,14 @@ class MainActivity : Activity() {
         startActivityForResult(intent, REQUEST_IMPORT)
     }
 
+    private fun chooseRecording() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "audio/*"
+        }
+        startActivityForResult(intent, REQUEST_IMPORT_AUDIO)
+    }
+
     private fun getDisplayName(uri: Uri): String {
         var name = "unknown_file"
 
@@ -311,6 +349,7 @@ class MainActivity : Activity() {
                 it.isFile && it.name.lowercase().endsWith(".mtv")
             }
             ?.map { it.name }
+            ?.sorted()
             ?: emptyList()
 
         val status = when {
@@ -358,6 +397,198 @@ class MainActivity : Activity() {
         return null
     }
 
+    private fun validateVoiceEncoder(): String? {
+        val modelError = validateModels()
+        if (modelError != null) return modelError
+
+        if (!File(
+                modelFolder,
+                "neutts-voice-encoder-q8_0.gguf"
+            ).isFile
+        ) {
+            return "Voice encoder is missing. Import neutts-voice-encoder-q8_0.gguf first."
+        }
+
+        return null
+    }
+
+    private fun transcriptForVoice(voiceFile: String): String? {
+        val known = voiceTranscripts[voiceFile.lowercase()]
+        if (known != null) return known
+
+        val metadataFile = File(
+            modelFolder,
+            "$voiceFile.transcript"
+        )
+
+        if (!metadataFile.isFile) return null
+
+        return try {
+            metadataFile.readText().trim().takeIf { it.isNotEmpty() }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun createCustomVoice() {
+        if (isCreatingVoice) return
+
+        val modelError = validateVoiceEncoder()
+        if (modelError != null) {
+            Toast.makeText(this, modelError, Toast.LENGTH_LONG).show()
+            return
+        }
+
+        val recordingUri = selectedRecordingUri
+
+        if (recordingUri == null) {
+            Toast.makeText(
+                this,
+                "Choose an audio recording first.",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+
+        val voiceName = customVoiceNameInput.text.toString().trim()
+        val transcript = customTranscriptInput.text.toString().trim()
+
+        if (voiceName.isBlank()) {
+            customVoiceNameInput.error = "Enter a voice name"
+            return
+        }
+
+        if (transcript.isBlank()) {
+            customTranscriptInput.error = "Enter the exact spoken words"
+            return
+        }
+
+        val safeName = voiceName
+            .lowercase()
+            .replace(Regex("[^a-z0-9_-]+"), "_")
+            .trim('_', '-')
+            .take(40)
+
+        if (safeName.isBlank()) {
+            customVoiceNameInput.error = "Enter a valid voice name"
+            return
+        }
+
+        val outputName = "$safeName.mtv"
+        val outputFile = File(modelFolder, outputName)
+        val transcriptFile = File(modelFolder, "$outputName.transcript")
+
+        if (outputFile.exists()) {
+            Toast.makeText(
+                this,
+                "A voice with this name already exists. Choose another name.",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+
+        isCreatingVoice = true
+        createVoiceButton.text = "Creating custom voice…"
+        createVoiceButton.isEnabled = false
+        createVoiceButton.alpha = 0.6f
+        recordingStatus.text = "Decoding your recording…"
+
+        Thread {
+            var speaker: Speaker? = null
+
+            try {
+                val samples = AudioFileDecoder.decode(
+                    this,
+                    recordingUri
+                )
+
+                if (samples.isEmpty()) {
+                    throw IllegalStateException(
+                        "The selected recording contains no audio."
+                    )
+                }
+
+                runOnUiThread {
+                    recordingStatus.text =
+                        "Recording decoded. Creating voice on CPU…"
+                }
+
+                speaker = Speaker()
+
+                val created = speaker.createVoice(
+                    folder = modelFolder.absolutePath,
+                    samples = samples,
+                    sampleRate = SAMPLE_RATE,
+                    transcript = transcript,
+                    outputFile = outputName,
+                    language = "en",
+                    threadCount = Runtime.getRuntime()
+                        .availableProcessors()
+                        .coerceIn(1, 8)
+                )
+
+                if (!created) {
+                    throw IllegalStateException(
+                        speaker.lastError().ifBlank {
+                            "NeuTTS could not create the custom voice."
+                        }
+                    )
+                }
+
+                if (!outputFile.isFile || outputFile.length() <= 0L) {
+                    throw IllegalStateException(
+                        "Voice creation returned success, but the voice file is missing or empty."
+                    )
+                }
+
+                transcriptFile.writeText(transcript)
+
+                runOnUiThread {
+                    refreshModelStatus()
+                    recordingStatus.text =
+                        "Custom voice created: $outputName"
+
+                    Toast.makeText(
+                        this,
+                        "Your custom voice has been created!",
+                        Toast.LENGTH_LONG
+                    ).show()
+
+                    customVoiceNameInput.text.clear()
+                    customTranscriptInput.text.clear()
+                    selectedRecordingUri = null
+                }
+
+            } catch (e: Exception) {
+                val error = e.message ?: "Unknown custom voice error."
+
+                runOnUiThread {
+                    recordingStatus.text =
+                        "Voice creation failed: $error"
+
+                    Toast.makeText(
+                        this,
+                        "Custom voice error: $error",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+
+            } finally {
+                try {
+                    speaker?.close()
+                } catch (_: Exception) {
+                }
+
+                runOnUiThread {
+                    isCreatingVoice = false
+                    createVoiceButton.text = "✦     Create custom voice"
+                    createVoiceButton.isEnabled = true
+                    createVoiceButton.alpha = 1f
+                }
+            }
+        }.start()
+    }
+
     private fun generateSpeech() {
         if (isGenerating) return
 
@@ -381,12 +612,12 @@ class MainActivity : Activity() {
         val selectedVoice = voiceSpinner.selectedItem?.toString()
             ?: ""
 
-        val transcript = voiceTranscripts[selectedVoice.lowercase()]
+        val transcript = transcriptForVoice(selectedVoice)
 
         if (transcript == null) {
             Toast.makeText(
                 this,
-                "Please select Amelia or Oscar.",
+                "This voice has no transcript information. Create it again using the custom voice section.",
                 Toast.LENGTH_LONG
             ).show()
             return
@@ -708,6 +939,14 @@ class MainActivity : Activity() {
             }
         }
 
+        if (requestCode == REQUEST_IMPORT_AUDIO) {
+            val uri = data.data ?: return
+            selectedRecordingUri = uri
+
+            val name = getDisplayName(uri)
+            recordingStatus.text = "Selected recording: $name"
+        }
+
         if (requestCode == REQUEST_EXPORT) {
             val uri = data.data ?: return
             val samples = generatedAudio ?: return
@@ -876,7 +1115,7 @@ class MainActivity : Activity() {
         section(
             content,
             "Voice selection",
-            "Choose an imported voice for your speech"
+            "Choose an imported or custom voice for your speech"
         )
 
         voiceSpinner = Spinner(this).apply {
@@ -894,6 +1133,112 @@ class MainActivity : Activity() {
             voiceSpinner,
             LinearLayout.LayoutParams(-1, dp(52))
         )
+
+        addSpace(content, 24)
+
+        val customVoiceCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            background = rounded(card, 18)
+        }
+
+        customVoiceCard.addView(
+            label("Create a custom voice", 18f, white, true)
+        )
+
+        addSpace(customVoiceCard, 6)
+
+        customVoiceCard.addView(
+            label(
+                "Use a recording of the voice you want to clone. Enter exactly what is spoken in that recording.",
+                12f,
+                muted
+            )
+        )
+
+        addSpace(customVoiceCard, 16)
+
+        customVoiceCard.addView(
+            label("Voice name", 13f, white, true)
+        )
+
+        addSpace(customVoiceCard, 7)
+
+        customVoiceNameInput = createInput("Example: MyVoice")
+        customVoiceCard.addView(customVoiceNameInput)
+
+        addSpace(customVoiceCard, 14)
+
+        customVoiceCard.addView(
+            label("Voice recording", 13f, white, true)
+        )
+
+        addSpace(customVoiceCard, 7)
+
+        val recordingButton = TextView(this).apply {
+            text = "＋     Choose audio recording"
+            buttonStyle(this)
+            setOnClickListener {
+                chooseRecording()
+            }
+        }
+
+        customVoiceCard.addView(
+            recordingButton,
+            LinearLayout.LayoutParams(-1, dp(48))
+        )
+
+        addSpace(customVoiceCard, 8)
+
+        recordingStatus = label(
+            "No recording selected.",
+            12f,
+            muted
+        )
+
+        customVoiceCard.addView(recordingStatus)
+
+        addSpace(customVoiceCard, 14)
+
+        customVoiceCard.addView(
+            label("Exact recording transcript", 13f, white, true)
+        )
+
+        addSpace(customVoiceCard, 7)
+
+        customTranscriptInput = createInput(
+            "Type every word spoken in the recording...",
+            true
+        )
+
+        customVoiceCard.addView(customTranscriptInput)
+
+        addSpace(customVoiceCard, 8)
+
+        customVoiceCard.addView(
+            label(
+                "Use clear speech with minimal background noise. The transcript should match the recording accurately.",
+                11f,
+                muted
+            )
+        )
+
+        addSpace(customVoiceCard, 16)
+
+        createVoiceButton = TextView(this).apply {
+            text = "✦     Create custom voice"
+            buttonStyle(this)
+            setOnClickListener {
+                createCustomVoice()
+            }
+        }
+
+        customVoiceCard.addView(
+            createVoiceButton,
+            LinearLayout.LayoutParams(-1, dp(52))
+        )
+
+        content.addView(customVoiceCard)
 
         addSpace(content, 24)
 
