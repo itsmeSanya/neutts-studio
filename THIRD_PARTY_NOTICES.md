@@ -7,3 +7,22 @@ The engine source is Apache-2.0 and its upstream attribution is reproduced in th
 ## ggml
 
 The ggml CPU backend is licensed under MIT. Its license text is included in `assets/third_party/GGML/LICENSE.txt`.
+
+
+## Sherpa-ONNX
+- Version: v2.0.4
+- License: Apache License 2.0
+- Upstream: https://github.com/k2-fsa/sherpa-onnx
+- License text is included in `app/src/main/assets/third_party/SherpaOnnx/LICENSE.txt`.
+
+## Supertonic 3 model
+- Upstream: https://huggingface.co/Supertone/supertonic-3
+- Model license: BigScience OpenRAIL-M
+- Copyright: Supertone Inc. (2026)
+- Model weights are downloaded from the official Sherpa-ONNX release archive after user action; they are not bundled in the APK.
+- OpenRAIL-M use-based restrictions apply. The app requests acknowledgement before first use. Full license: https://huggingface.co/Supertone/supertonic-3/blob/main/LICENSE
+
+## Apache Commons Compress
+- Version: 1.27.1
+- License: Apache License 2.0
+- Used for verified bzip2/tar model-pack extraction. License text is included in `app/src/main/assets/third_party/CommonsCompress/LICENSE.txt`.

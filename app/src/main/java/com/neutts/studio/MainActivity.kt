@@ -59,6 +59,8 @@ class MainActivity : Activity() {
     private lateinit var audioVoiceSpinner: Spinner
     private lateinit var engineSpinner: Spinner
     private lateinit var speakingStyleSpinner: Spinner
+    private lateinit var supertonicLanguageSpinner: Spinner
+    private lateinit var supertonicSpeedSpinner: Spinner
     private lateinit var outputFormatSpinner: Spinner
     private lateinit var mp3BitrateSpinner: Spinner
     private lateinit var cpuThreadsSpinner: Spinner
@@ -106,6 +108,7 @@ class MainActivity : Activity() {
     private var isGenerating = false
     private var isCreatingVoice = false
     private var isSavingAudio = false
+    @Volatile private var supertonicInstallInProgress = false
     private var playbackSpeed = 1.0f
     @Volatile private var cancelGenerationRequested = false
     @Volatile private var activeEngine: TtsEngine? = null
@@ -365,6 +368,7 @@ class MainActivity : Activity() {
                             lower == "neutts-decoder-q8_0.gguf" ||
                             lower == "neutts-voice-encoder-q8_0.gguf" ||
                             lower == TinyVocaHindiRegistry.MODEL_FILE ||
+                            (lower.startsWith("sherpa-supertonic3-") && (lower.endsWith(".onnx") || lower.endsWith(".bin") || lower.endsWith(".json"))) ||
                             lower.endsWith(".mtv") || lower.endsWith(".mtv.transcript") ||
                             lower.endsWith(".zip")
                         if (!allowed) throw IOException("Unsupported file type.")
@@ -642,12 +646,16 @@ class MainActivity : Activity() {
             ?.sorted()
             ?: emptyList()
         val tinyVocaPresent = File(modelFolder, TinyVocaHindiRegistry.MODEL_FILE).let { it.isFile && it.length() > 0L }
+        val supertonicReady = ModelManager(modelFolder).inspect(SupertonicRegistry.manifest).readyForSynthesis
         modelStatus.text = when {
-            backbone && decoder && voices.isNotEmpty() && tinyVocaPresent -> "NeuTTS models and ${voices.size} voice(s) imported • Tiny Voca Hindi installed."
+            backbone && decoder && voices.isNotEmpty() && tinyVocaPresent && supertonicReady -> "NeuTTS, Tiny Voca Hindi and Supertonic 3 are installed."
+            backbone && decoder && voices.isNotEmpty() && tinyVocaPresent -> "NeuTTS models, voices and Tiny Voca Hindi are installed."
             backbone && decoder && voices.isNotEmpty() -> "NeuTTS models and ${voices.size} voice(s) imported."
             backbone && decoder -> "NeuTTS models imported. Import an .mtv voice file."
             backbone || decoder -> "One NeuTTS model file found. Import both NeuTTS GGUF files."
+            tinyVocaPresent && supertonicReady -> "Tiny Voca Hindi and Supertonic 3 are installed."
             tinyVocaPresent -> "Tiny Voca Hindi model installed. NeuTTS assets can be imported separately."
+            supertonicReady -> "Supertonic 3 model pack installed and ready."
             else -> "No model files imported yet."
         }
 
@@ -657,6 +665,18 @@ class MainActivity : Activity() {
             if (isAudioPicker && selectedEngineId() == "tiny-voca-hindi") {
                 picker.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, listOf("Built-in female voice • Hindi"))
                 picker.isEnabled = false
+                return
+            }
+            if (isAudioPicker && selectedEngineId() == "supertonic-3") {
+                picker.isEnabled = true
+                picker.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, SupertonicRegistry.SPEAKERS)
+                picker.setSelection(studioPreferences.getInt("supertonic_speaker", 0).coerceIn(0, 9))
+                picker.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+                    override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+                    override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                        studioPreferences.edit().putInt("supertonic_speaker", position).apply()
+                    }
+                }
                 return
             }
             picker.isEnabled = true
@@ -679,7 +699,11 @@ class MainActivity : Activity() {
 
     private fun selectedEngineId(): String {
         if (!::engineSpinner.isInitialized) return studioPreferences.getString("selected_engine", "neutts") ?: "neutts"
-        return if (engineSpinner.selectedItemPosition == 1) "tiny-voca-hindi" else "neutts"
+        return when (engineSpinner.selectedItemPosition) {
+            1 -> "tiny-voca-hindi"
+            2 -> "supertonic-3"
+            else -> "neutts"
+        }
     }
 
     private fun validateTinyVocaHindiModel(): String? {
@@ -687,6 +711,69 @@ class MainActivity : Activity() {
         return if (!model.isFile || model.length() <= 0L) {
             "Tiny Voca Hindi model is missing. Import ${TinyVocaHindiRegistry.MODEL_FILE} first."
         } else null
+    }
+
+    private fun validateSupertonicModel(): String? {
+        val profile = ModelManager(modelFolder).inspect(SupertonicRegistry.manifest)
+        if (!profile.compatible) return "Supertonic ONNX runtime is not compatible with this Android device."
+        val missing = profile.assets.filter { !it.installed || it.problem != null }
+        return if (missing.isEmpty()) null else "Supertonic 3 model pack is incomplete. Download and install it from Files → Model catalogue."
+    }
+
+    private fun selectedSupertonicLanguage(): String {
+        if (!::supertonicLanguageSpinner.isInitialized) return studioPreferences.getString("supertonic_language", "hi") ?: "hi"
+        return supertonicLanguageSpinner.selectedItem?.toString()?.substringAfter("•")?.trim()
+            ?.takeIf { it in SupertonicRegistry.LANGUAGES } ?: "hi"
+    }
+
+    private fun selectedSupertonicSpeed(): Float {
+        if (!::supertonicSpeedSpinner.isInitialized) return studioPreferences.getFloat("supertonic_speed", 1.0f).coerceIn(0.5f, 2.0f)
+        return supertonicSpeedSpinner.selectedItem?.toString()?.substringBefore('×')?.trim()
+            ?.toFloatOrNull()?.coerceIn(0.5f, 2.0f) ?: 1.0f
+    }
+
+    private fun installSupertonicModelPack(status: TextView, button: TextView) {
+        if (supertonicInstallInProgress) return
+        val availableBytes = try { StatFs(modelFolder.absolutePath).availableBytes } catch (_: Exception) { 0L }
+        val requiredBytes = 512L * 1024L * 1024L
+        if (availableBytes < requiredBytes) {
+            status.text = "Not enough free space. At least 512 MB is recommended before installing this model pack."
+            Toast.makeText(this, status.text, Toast.LENGTH_LONG).show()
+            return
+        }
+        supertonicInstallInProgress = true
+        button.isEnabled = false
+        button.text = "Downloading model pack…"
+        status.text = "Preparing verified download (about 129 MB)…"
+        Thread {
+            try {
+                val manager = ModelManager(modelFolder)
+                val archive = manager.downloadAsset(SupertonicRegistry.archiveRequirement) { downloaded, total ->
+                    val percent = if (total != null && total > 0L) (downloaded * 100L / total).toInt().coerceIn(0, 100) else 0
+                    runOnUiThread {
+                        status.text = "Downloading verified Supertonic pack… $percent% (${downloaded / (1024L * 1024L)} MB)"
+                    }
+                }
+                runOnUiThread { status.text = "Checksum verified. Safely installing seven ONNX model assets…" }
+                val installed = SupertonicModelInstaller.install(archive, modelFolder)
+                archive.delete()
+                runOnUiThread {
+                    supertonicInstallInProgress = false
+                    refreshModelStatus()
+                    refreshLibraryFiles()
+                    Toast.makeText(this, "Supertonic 3 installed: ${installed.size} verified model assets.", Toast.LENGTH_LONG).show()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    supertonicInstallInProgress = false
+                    button.isEnabled = true
+                    button.text = "Retry download & install"
+                    status.text = "Install failed: ${e.message ?: "Unknown error"}. A verified partial download can resume."
+                    Toast.makeText(this, status.text, Toast.LENGTH_LONG).show()
+                    refreshModelStatus()
+                }
+            }
+        }.start()
     }
 
     private fun selectedThreadCount(): Int {
@@ -997,17 +1084,42 @@ class MainActivity : Activity() {
         }
 
         val engineId = selectedEngineId()
-        val modelError = if (engineId == "tiny-voca-hindi") validateTinyVocaHindiModel() else validateModels()
+        if (engineId == "supertonic-3" && !studioPreferences.getBoolean("supertonic_openrail_accepted", false)) {
+            AlertDialog.Builder(this)
+                .setTitle("Supertonic 3 model license")
+                .setMessage("Supertonic 3 is distributed under the OpenRAIL-M license, which includes use-based restrictions. Do not use it for unlawful activity, impersonation without consent, harmful misinformation, harassment or other prohibited uses. You must comply with the full license at huggingface.co/Supertone/supertonic-3/blob/main/LICENSE.\n\nDo you agree to follow these terms?")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("I agree") { _, _ ->
+                    studioPreferences.edit().putBoolean("supertonic_openrail_accepted", true).apply()
+                    generateSpeech()
+                }
+                .show()
+            return
+        }
+        val modelError = when (engineId) {
+            "tiny-voca-hindi" -> validateTinyVocaHindiModel()
+            "supertonic-3" -> validateSupertonicModel()
+            else -> validateModels()
+        }
         if (modelError != null) {
             Toast.makeText(this, modelError, Toast.LENGTH_LONG).show()
             return
         }
 
-        val selectedVoice = if (engineId == "tiny-voca-hindi") "female-hi" else audioVoiceSpinner.selectedItem?.toString() ?: ""
+        val selectedVoice = when (engineId) {
+            "tiny-voca-hindi" -> "female-hi"
+            "supertonic-3" -> "speaker-" + (((audioVoiceSpinner.selectedItem?.toString()?.substringAfterLast(' ')?.toIntOrNull() ?: 1) - 1).coerceIn(0, 9))
+            else -> audioVoiceSpinner.selectedItem?.toString() ?: ""
+        }
         val selectedStyle = if (engineId == "tiny-voca-hindi") speakingStyleSpinner.selectedItem?.toString() ?: "neutral" else null
-        val language = if (engineId == "tiny-voca-hindi") "hi" else "en"
+        val language = when (engineId) {
+            "tiny-voca-hindi" -> "hi"
+            "supertonic-3" -> selectedSupertonicLanguage()
+            else -> "en"
+        }
+        val selectedSpeed = if (engineId == "supertonic-3") selectedSupertonicSpeed() else null
         val selectedOutputFormat = outputFormatSpinner.selectedItem?.toString() ?: "WAV"
-        val transcript = if (engineId == "tiny-voca-hindi") null else transcriptForVoice(selectedVoice)
+        val transcript = if (engineId == "neutts") transcriptForVoice(selectedVoice) else null
 
         if (engineId == "neutts" && transcript == null) {
             Toast.makeText(
@@ -1114,7 +1226,8 @@ class MainActivity : Activity() {
                             text = chunk,
                             language = language,
                             voiceId = selectedVoice,
-                            speakingStyle = selectedStyle
+                            speakingStyle = selectedStyle,
+                            speed = selectedSpeed
                         )
                     )
                     if (cancelGenerationRequested) {
@@ -1893,7 +2006,9 @@ class MainActivity : Activity() {
         fileListContainer.removeAllViews()
         try {
             val voices = modelFolder.listFiles()?.filter { it.isFile && it.name.lowercase().endsWith(".mtv") }?.sortedBy { it.name.lowercase() } ?: emptyList()
-            val modelFiles = modelFolder.listFiles()?.filter { it.isFile && it.name.lowercase().endsWith(".gguf") }?.sortedBy { it.name.lowercase() } ?: emptyList()
+            val modelFiles = modelFolder.listFiles()?.filter {
+                it.isFile && (it.name.lowercase().endsWith(".gguf") || it.name.startsWith("sherpa-supertonic3-"))
+            }?.sortedBy { it.name.lowercase() } ?: emptyList()
             val engineDataFolder = File(modelFolder, "neutts-data")
             val engineDataFiles = if (engineDataFolder.isDirectory) engineDataFolder.walkTopDown().filter { it.isFile }.toList() else emptyList()
             fileCountLabel.text = "${voices.size + modelFiles.size + engineDataFiles.size} resource file(s) • ${voices.size} voice(s) • ${modelFiles.size} model(s)"
@@ -1916,6 +2031,29 @@ class MainActivity : Activity() {
                 addSpace(row, 8); row.addView(actions); fileListContainer.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
             }
             addHeading("Model catalogue & requirements", "Installed profiles, compatibility and required assets")
+            val supertonicProfile = ModelManager(modelFolder).inspect(SupertonicRegistry.manifest)
+            val supertonicCard = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(12), dp(12), dp(12), dp(12))
+                background = rounded(card, 12)
+            }
+            supertonicCard.addView(label("Supertonic 3 multilingual model pack", 13f, white, true))
+            val supertonicStatus = label(
+                if (supertonicProfile.readyForSynthesis) "Installed • 31 languages • 10 speakers"
+                else "Not installed • approximately 129 MB download • SHA-256 verified",
+                10f,
+                muted
+            )
+            supertonicCard.addView(supertonicStatus)
+            addSpace(supertonicCard, 8)
+            val supertonicButton = TextView(this).apply {
+                text = if (supertonicProfile.readyForSynthesis) "Reinstall / repair model pack" else "Download & install verified model pack"
+                buttonStyle(this)
+                textSize = 12f
+                setOnClickListener { installSupertonicModelPack(supertonicStatus, this) }
+            }
+            supertonicCard.addView(supertonicButton, LinearLayout.LayoutParams(-1, dp(44)))
+            fileListContainer.addView(supertonicCard, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
             EngineRegistry.availableManifests().forEach { manifest ->
                 val profile = ModelManager(modelFolder).inspect(manifest)
                 val missing = profile.assets.filter { it.requirement.requiredForSynthesis && !it.installed }
@@ -2086,18 +2224,28 @@ class MainActivity : Activity() {
             adapter = ArrayAdapter(
                 this@MainActivity,
                 android.R.layout.simple_spinner_dropdown_item,
-                listOf("NeuTTS • English / voice cloning", "Tiny Voca Hindi 5M • Hindi")
+                listOf("NeuTTS • English / voice cloning", "Tiny Voca Hindi 5M • Hindi", "Supertonic 3 • 31 languages / 10 speakers")
             )
             setPadding(dp(10), dp(5), dp(10), dp(5))
             background = rounded(card, 12)
-            setSelection(if (studioPreferences.getString("selected_engine", "neutts") == "tiny-voca-hindi") 1 else 0)
+            setSelection(when (studioPreferences.getString("selected_engine", "neutts")) {
+                "tiny-voca-hindi" -> 1
+                "supertonic-3" -> 2
+                else -> 0
+            })
             onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
                 override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
                 override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
-                    val engineId = if (position == 1) "tiny-voca-hindi" else "neutts"
+                    val engineId = when (position) {
+                        1 -> "tiny-voca-hindi"
+                        2 -> "supertonic-3"
+                        else -> "neutts"
+                    }
                     studioPreferences.edit().putString("selected_engine", engineId).apply()
                     if (::audioVoiceSpinner.isInitialized) refreshModelStatus()
                     if (::speakingStyleSpinner.isInitialized) speakingStyleSpinner.isEnabled = engineId == "tiny-voca-hindi"
+                    if (::supertonicLanguageSpinner.isInitialized) supertonicLanguageSpinner.isEnabled = engineId == "supertonic-3"
+                    if (::supertonicSpeedSpinner.isInitialized) supertonicSpeedSpinner.isEnabled = engineId == "supertonic-3"
                 }
             }
         }
@@ -2120,12 +2268,50 @@ class MainActivity : Activity() {
             }
         }
         audioPage.addView(speakingStyleSpinner, LinearLayout.LayoutParams(-1, dp(48)))
+        addSpace(audioPage, 12)
+        audioPage.addView(label("Supertonic 3 language (31 languages)", 13f, white, true))
+        addSpace(audioPage, 5)
+        supertonicLanguageSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, SupertonicRegistry.LANGUAGE_OPTIONS)
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = rounded(card, 12)
+            val saved = studioPreferences.getString("supertonic_language", "hi") ?: "hi"
+            setSelection(SupertonicRegistry.LANGUAGE_OPTIONS.indexOfFirst { it.endsWith("• $saved") }.coerceAtLeast(0))
+            isEnabled = selectedEngineId() == "supertonic-3"
+            onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+                override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+                override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    val code = SupertonicRegistry.LANGUAGE_OPTIONS[position].substringAfter("•").trim()
+                    studioPreferences.edit().putString("supertonic_language", code).apply()
+                }
+            }
+        }
+        audioPage.addView(supertonicLanguageSpinner, LinearLayout.LayoutParams(-1, dp(48)))
+        addSpace(audioPage, 10)
+        audioPage.addView(label("Supertonic 3 generation speed", 13f, white, true))
+        addSpace(audioPage, 5)
+        supertonicSpeedSpinner = Spinner(this).apply {
+            val speeds = listOf("0.75×", "1.0×", "1.25×", "1.5×", "1.75×")
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, speeds)
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = rounded(card, 12)
+            val saved = studioPreferences.getFloat("supertonic_speed", 1.0f)
+            setSelection(speeds.indexOfFirst { it.substringBefore('×').toFloatOrNull() == saved }.let { if (it >= 0) it else 1 })
+            isEnabled = selectedEngineId() == "supertonic-3"
+            onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+                override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+                override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    studioPreferences.edit().putFloat("supertonic_speed", speeds[position].substringBefore('×').toFloat()).apply()
+                }
+            }
+        }
+        audioPage.addView(supertonicSpeedSpinner, LinearLayout.LayoutParams(-1, dp(48)))
         addSpace(audioPage, 18)
 
         section(
             audioPage,
             "Voice for speech generation",
-            "NeuTTS uses imported voices; Tiny Voca Hindi has one built-in female voice"
+            "NeuTTS uses imported voices; Tiny Voca has one female voice; Supertonic has ten preset speakers"
         )
         audioVoiceSpinner = Spinner(this).apply {
             adapter = ArrayAdapter(

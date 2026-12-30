@@ -4,7 +4,8 @@ package com.neutts.studio
 object EngineRegistry {
     private val manifests: Map<String, TtsModelManifest> = mapOf(
         NeuTtsEngineRegistry.manifest.id to NeuTtsEngineRegistry.manifest,
-        TinyVocaHindiRegistry.manifest.id to TinyVocaHindiRegistry.manifest
+        TinyVocaHindiRegistry.manifest.id to TinyVocaHindiRegistry.manifest,
+        SupertonicRegistry.manifest.id to SupertonicRegistry.manifest
     )
 
     fun availableManifests(): List<TtsModelManifest> = manifests.values.toList()
@@ -13,6 +14,7 @@ object EngineRegistry {
     fun create(engineId: String): TtsEngine = when (engineId) {
         "neutts" -> NeuTtsEngineAdapter()
         "tiny-voca-hindi" -> TinyVocaHindiEngineAdapter()
+        "supertonic-3" -> SupertonicEngineAdapter()
         else -> throw IllegalArgumentException("Unsupported TTS engine: $engineId")
     }
 }

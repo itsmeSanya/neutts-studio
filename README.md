@@ -1,6 +1,6 @@
 # NeuTTS Studio
 
-Offline multi-engine AI text-to-speech studio for Android, initially powered by NeuTTS and Tiny Voca Hindi CPU runtimes.
+Offline multi-engine AI text-to-speech studio for Android, powered by NeuTTS, Tiny Voca Hindi and Sherpa-ONNX runtimes.
 
 ## Current build
 
@@ -12,8 +12,8 @@ Offline multi-engine AI text-to-speech studio for Android, initially powered by 
 
 ## Features
 
-- Offline speech generation using local NeuTTS or Tiny Voca Hindi model files.
-- Independent runtime adapters: NeuTTS (English, voice cloning) and Tiny Voca Hindi 5M (Hindi, one built-in female voice, eight speaking styles).
+- Offline speech generation using local NeuTTS, Tiny Voca Hindi or Supertonic 3 model files.
+- Independent runtime adapters: NeuTTS (English, voice cloning), Tiny Voca Hindi 5M (Hindi, eight styles) and Sherpa-ONNX Supertonic 3 (31 languages, 10 preset speakers, speed control).
 - Long-text generation in configurable chunks, assembled into one audio result.
 - WAV and MP3 export, including selectable MP3 bitrate.
 - CPU thread and chunk-size controls, with saved preferences.
@@ -24,8 +24,15 @@ Offline multi-engine AI text-to-speech studio for Android, initially powered by 
 - File import validation and guarded ZIP extraction.
 - Native synthesis cancellation support.
 - Separate GGML v0.29 CPU runtime for Tiny Voca Hindi; GGUF model weights are imported separately and are not bundled in the APK.
+- Separate Sherpa-ONNX v2.0.4 / ONNX Runtime CPU backend for Supertonic 3; its model pack is downloaded separately and is not bundled in the APK.
 - Manifest-driven model catalogue with device compatibility and asset integrity inspection.
+- Supertonic 3 verified model-pack download and safe bzip2/tar extraction with rollback.
 - Resumable HTTPS model downloads with mandatory pinned SHA-256 verification and atomic installation when verified catalogue metadata is available.
+
+## Model licensing
+
+- Supertonic 3 model weights use OpenRAIL-M, which includes use-based restrictions. The app requests acknowledgement before first use. The runtime is Apache-2.0.
+- See `THIRD_PARTY_NOTICES.md` and `docs/SUPERTONIC_ONNX.md`.
 
 ## Storage
 

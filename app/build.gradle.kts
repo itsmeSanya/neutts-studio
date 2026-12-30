@@ -54,6 +54,8 @@ val lameAar by configurations.creating {
 dependencies {
     implementation(files("libs/neutts.aar"))
     add(lameAar.name, "net.qiujuer.lame:lame:1.0.0")
+    implementation("com.github.k2-fsa:sherpa-onnx:v2.0.4")
+    implementation("org.apache.commons:commons-compress:1.27.1")
 }
 
 val extractLameNative by tasks.registering(Sync::class) {

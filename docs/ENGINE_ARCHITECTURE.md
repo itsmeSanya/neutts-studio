@@ -51,7 +51,7 @@ Hashes and download URLs are deliberately not fabricated. They must be checked a
 - Requires `tts_hi_5m_q8_0.gguf`, imported separately; no weights are bundled in the APK.
 - Does not support cloning, streaming or speed control. See `docs/TINY_VOCA_HINDI.md` for source pin, licensing and limitations.
 
-## Legacy NeuTTS profile details
+### Supertonic 3\n\n- Runtime: `sherpa-onnx` v2.0.4 / ONNX Runtime CPU backend.\n- Supertonic 3 int8 model: 31 languages, 10 preset speaker IDs, 24 kHz mono, speed control.\n- Seven ONNX/config/tokenizer/voice assets are downloaded from the official release archive after SHA-256 verification, then extracted transactionally.\n- Model weights use OpenRAIL-M; runtime uses Apache-2.0. See `docs/SUPERTONIC_ONNX.md`.\n- The current adapter uses the runtime callback for cooperative cancellation but returns complete audio buffers to the shared Studio pipeline.\n\n## Legacy NeuTTS profile details
 
 - Runtime: `neutts-native`, backed by the existing NeuTTS AAR and JNI library.
 - Assets: backbone, decoder and voice encoder GGUF files, plus the existing bundled `neutts-data` resources.
