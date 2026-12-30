@@ -106,7 +106,7 @@ class MainActivity : Activity() {
     private var isSavingAudio = false
     private var playbackSpeed = 1.0f
     @Volatile private var cancelGenerationRequested = false
-    @Volatile private var activeSpeaker: Speaker? = null
+    @Volatile private var activeEngine: TtsEngine? = null
     private lateinit var cancelGenerationButton: TextView
     private val studioPreferences by lazy { getSharedPreferences("studio_settings", MODE_PRIVATE) }
 
@@ -819,7 +819,7 @@ class MainActivity : Activity() {
         recordingStatus.text = "Decoding your recording…"
 
         Thread {
-            var speaker: Speaker? = null
+            var voiceEngine: VoiceCreationCapableEngine? = null
 
             try {
                 val samples = AudioFileDecoder.decode(
@@ -838,21 +838,25 @@ class MainActivity : Activity() {
                         "Recording decoded. Creating voice on CPU…"
                 }
 
-                speaker = Speaker()
+                val capableEngine = EngineRegistry.create("neutts") as? VoiceCreationCapableEngine
+                    ?: throw IllegalStateException("The selected engine does not support custom voice creation.")
+                voiceEngine = capableEngine
 
-                val created = speaker.createVoice(
-                    folder = modelFolder.absolutePath,
-                    samples = samples,
-                    sampleRate = SAMPLE_RATE,
-                    transcript = transcript,
-                    outputFile = outputName,
-                    language = "en",
-                    threadCount = voiceCreationThreadCount
+                val created = capableEngine.createVoice(
+                    VoiceCreationRequest(
+                        modelDirectory = modelFolder,
+                        samples = samples,
+                        sampleRate = SAMPLE_RATE,
+                        transcript = transcript,
+                        outputFileName = outputName,
+                        language = "en",
+                        threadCount = voiceCreationThreadCount
+                    )
                 )
 
                 if (!created) {
                     throw IllegalStateException(
-                        speaker.lastError().ifBlank {
+                        capableEngine.lastError().ifBlank {
                             "NeuTTS could not create the custom voice."
                         }
                     )
@@ -907,9 +911,8 @@ class MainActivity : Activity() {
                 }
 
             } finally {
-                activeSpeaker = null
                 try {
-                    speaker?.close()
+                    voiceEngine?.close()
                 } catch (_: Exception) {
                 }
 
@@ -1065,25 +1068,32 @@ class MainActivity : Activity() {
         stopPlayback()
 
         Thread {
-            var speaker: Speaker? = null
+            var engine: TtsEngine? = null
 
             try {
-                speaker = Speaker()
+                val openedEngine = EngineRegistry.create("neutts")
+                engine = openedEngine
 
-                val opened = speaker.open(
-                    folder = modelFolder.absolutePath,
-                    voiceFile = selectedVoice,
-                    transcript = transcript,
-                    language = "en",
-                    threadCount = generationThreadCount
+                val opened = openedEngine.open(
+                    EngineSessionRequest(
+                        modelDirectory = modelFolder,
+                        voiceId = selectedVoice,
+                        voiceReference = EngineVoiceReference(
+                            assetFileName = selectedVoice,
+                            transcript = transcript,
+                            language = "en"
+                        ),
+                        language = "en",
+                        threadCount = generationThreadCount
+                    )
                 )
 
                 if (!opened) {
-                    throw IllegalStateException(speaker.lastError())
+                    throw IllegalStateException(openedEngine.lastError())
                 }
-                activeSpeaker = speaker
+                activeEngine = openedEngine
                 if (cancelGenerationRequested) {
-                    speaker.cancel()
+                    openedEngine.cancel()
                     throw java.util.concurrent.CancellationException("Generation cancelled by user.")
                 }
 
@@ -1098,18 +1108,29 @@ class MainActivity : Activity() {
                         "Generating section ${index + 1}/${chunks.size}"
                     )
 
-                    val part = speaker.speak(chunk)
+                    val audio = openedEngine.synthesize(
+                        SpeechRequest(
+                            text = chunk,
+                            language = "en",
+                            voiceId = selectedVoice
+                        )
+                    )
                     if (cancelGenerationRequested) {
                         throw java.util.concurrent.CancellationException("Generation cancelled by user.")
                     }
-                    if (part == null || part.isEmpty()) {
+                    if (audio == null || audio.samples.isEmpty()) {
                         throw IllegalStateException(
-                            speaker.lastError().ifBlank {
-                                "NeuTTS returned no audio for section ${index + 1}."
+                            openedEngine.lastError().ifBlank {
+                                "The selected engine returned no audio for section ${index + 1}."
                             }
                         )
                     }
-
+                    if (audio.sampleRate != SAMPLE_RATE || audio.channels != 1) {
+                        throw IllegalStateException(
+                            "The selected engine returned an unsupported audio format: ${audio.sampleRate} Hz, ${audio.channels} channel(s)."
+                        )
+                    }
+                    val part = audio.samples
                     if (part.size > Int.MAX_VALUE - totalSamples) {
                         throw IllegalStateException("Generated audio is too large to process safely. Try a shorter script or smaller chunks.")
                     }
@@ -1195,9 +1216,9 @@ class MainActivity : Activity() {
                 }
 
             } finally {
-                if (activeSpeaker === speaker) activeSpeaker = null
+                if (activeEngine === engine) activeEngine = null
                 try {
-                    speaker?.close()
+                    engine?.close()
                 } catch (_: Exception) {
                 }
 
@@ -1918,7 +1939,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         cancelGenerationRequested = true
-        activeSpeaker?.cancel()
+        activeEngine?.cancel()
         stopPlayback()
         super.onDestroy()
     }
@@ -2416,7 +2437,7 @@ class MainActivity : Activity() {
             setOnClickListener {
                 if (isGenerating) {
                     cancelGenerationRequested = true
-                    activeSpeaker?.cancel()
+                    activeEngine?.cancel()
                     text = "Cancelling current section…"
                     isEnabled = false
                     outputStatus.text = "Cancellation requested. Stopping native synthesis…"
