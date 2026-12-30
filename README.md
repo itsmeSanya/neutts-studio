@@ -1,6 +1,6 @@
 # NeuTTS Studio
 
-Offline AI text-to-speech studio for Android, powered by the NeuTTS CPU engine.
+Offline multi-engine AI text-to-speech studio for Android, initially powered by NeuTTS and Tiny Voca Hindi CPU runtimes.
 
 ## Current build
 
@@ -12,7 +12,8 @@ Offline AI text-to-speech studio for Android, powered by the NeuTTS CPU engine.
 
 ## Features
 
-- Offline speech generation using local NeuTTS models and voice files.
+- Offline speech generation using local NeuTTS or Tiny Voca Hindi model files.
+- Independent runtime adapters: NeuTTS (English, voice cloning) and Tiny Voca Hindi 5M (Hindi, one built-in female voice, eight speaking styles).
 - Long-text generation in configurable chunks, assembled into one audio result.
 - WAV and MP3 export, including selectable MP3 bitrate.
 - CPU thread and chunk-size controls, with saved preferences.
@@ -21,7 +22,10 @@ Offline AI text-to-speech studio for Android, powered by the NeuTTS CPU engine.
 - Shared Documents/NeuTTS Studio library for generated audio and created voices.
 - History records, playback controls, seeking, rename, export, and deletion.
 - File import validation and guarded ZIP extraction.
-- Native synthesis cancellation support.\n- Manifest-driven model catalogue with device compatibility and asset integrity inspection.\n- Resumable HTTPS model downloads with mandatory pinned SHA-256 verification and atomic installation when verified catalogue metadata is available.
+- Native synthesis cancellation support.
+- Separate GGML v0.29 CPU runtime for Tiny Voca Hindi; GGUF model weights are imported separately and are not bundled in the APK.
+- Manifest-driven model catalogue with device compatibility and asset integrity inspection.
+- Resumable HTTPS model downloads with mandatory pinned SHA-256 verification and atomic installation when verified catalogue metadata is available.
 
 ## Storage
 

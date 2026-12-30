@@ -36,7 +36,22 @@ Each model profile records:
 
 Hashes and download URLs are deliberately not fabricated. They must be checked against the exact upstream release before a downloader is allowed to use them.
 
-## Current NeuTTS profile
+## Current engine profiles
+
+### NeuTTS
+
+- Runtime: `neutts-native`, backed by the existing NeuTTS AAR and JNI library.
+- English synthesis, .mtv voice references and optional custom voice creation.
+- Existing backbone, decoder and voice encoder GGUF files plus bundled `neutts-data`.
+
+### Tiny Voca Hindi 5M
+
+- Runtime: `tiny-voca-ggml`, a separate upstream ggml v0.29.0 implementation with its own JNI bridge.
+- Hindi only, one built-in female voice, eight styles, 24 kHz mono output.
+- Requires `tts_hi_5m_q8_0.gguf`, imported separately; no weights are bundled in the APK.
+- Does not support cloning, streaming or speed control. See `docs/TINY_VOCA_HINDI.md` for source pin, licensing and limitations.
+
+## Legacy NeuTTS profile details
 
 - Runtime: `neutts-native`, backed by the existing NeuTTS AAR and JNI library.
 - Assets: backbone, decoder and voice encoder GGUF files, plus the existing bundled `neutts-data` resources.

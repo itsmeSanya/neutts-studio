@@ -57,6 +57,8 @@ class MainActivity : Activity() {
     private lateinit var modelStatus: TextView
     private lateinit var voiceSpinner: Spinner
     private lateinit var audioVoiceSpinner: Spinner
+    private lateinit var engineSpinner: Spinner
+    private lateinit var speakingStyleSpinner: Spinner
     private lateinit var outputFormatSpinner: Spinner
     private lateinit var mp3BitrateSpinner: Spinner
     private lateinit var cpuThreadsSpinner: Spinner
@@ -362,6 +364,7 @@ class MainActivity : Activity() {
                         val allowed = lower == "neutts-backbone-q8_0.gguf" ||
                             lower == "neutts-decoder-q8_0.gguf" ||
                             lower == "neutts-voice-encoder-q8_0.gguf" ||
+                            lower == TinyVocaHindiRegistry.MODEL_FILE ||
                             lower.endsWith(".mtv") || lower.endsWith(".mtv.transcript") ||
                             lower.endsWith(".zip")
                         if (!allowed) throw IOException("Unsupported file type.")
@@ -631,62 +634,59 @@ class MainActivity : Activity() {
     }
 
     private fun refreshModelStatus() {
-        val backbone = File(
-            modelFolder,
-            "neutts-backbone-q8_0.gguf"
-        ).exists()
-
-        val decoder = File(
-            modelFolder,
-            "neutts-decoder-q8_0.gguf"
-        ).exists()
-
+        val backbone = File(modelFolder, "neutts-backbone-q8_0.gguf").isFile
+        val decoder = File(modelFolder, "neutts-decoder-q8_0.gguf").isFile
         val voices = modelFolder.listFiles()
-            ?.filter {
-                it.isFile && it.name.lowercase().endsWith(".mtv")
-            }
+            ?.filter { it.isFile && it.name.lowercase().endsWith(".mtv") }
             ?.map { it.name }
             ?.sorted()
             ?: emptyList()
-
-        val status = when {
-            backbone && decoder && voices.isNotEmpty() ->
-                "Model files and ${voices.size} voice(s) imported."
-
-            backbone && decoder ->
-                "Model files imported. Import an .mtv voice file."
-
-            backbone || decoder ->
-                "One model file found. Import both GGUF files."
-
-            else ->
-                "No model files imported yet."
+        val tinyVocaPresent = File(modelFolder, TinyVocaHindiRegistry.MODEL_FILE).let { it.isFile && it.length() > 0L }
+        modelStatus.text = when {
+            backbone && decoder && voices.isNotEmpty() && tinyVocaPresent -> "NeuTTS models and ${voices.size} voice(s) imported • Tiny Voca Hindi installed."
+            backbone && decoder && voices.isNotEmpty() -> "NeuTTS models and ${voices.size} voice(s) imported."
+            backbone && decoder -> "NeuTTS models imported. Import an .mtv voice file."
+            backbone || decoder -> "One NeuTTS model file found. Import both NeuTTS GGUF files."
+            tinyVocaPresent -> "Tiny Voca Hindi model installed. NeuTTS assets can be imported separately."
+            else -> "No model files imported yet."
         }
 
-        modelStatus.text = status
-
-        val voiceNames = if (voices.isEmpty()) {
-            listOf("No voice imported")
-        } else {
-            voices
-        }
-
+        val voiceNames = if (voices.isEmpty()) listOf("No voice imported") else voices
         fun updateVoicePicker(picker: Spinner) {
+            val isAudioPicker = picker === audioVoiceSpinner
+            if (isAudioPicker && selectedEngineId() == "tiny-voca-hindi") {
+                picker.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, listOf("Built-in female voice • Hindi"))
+                picker.isEnabled = false
+                return
+            }
+            picker.isEnabled = true
             val previous = picker.selectedItem?.toString()
-            val saved = if (picker === audioVoiceSpinner) studioPreferences.getString("selected_voice", null) else previous
+            val saved = if (isAudioPicker) studioPreferences.getString("selected_voice", null) else previous
             picker.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, voiceNames)
             val preferred = saved ?: previous
             val index = voiceNames.indexOf(preferred)
             if (index >= 0) picker.setSelection(index)
-            if (picker === audioVoiceSpinner) picker.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+            if (isAudioPicker) picker.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
                 override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
                 override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
                     studioPreferences.edit().putString("selected_voice", voiceNames[position]).apply()
                 }
             }
         }
-        updateVoicePicker(voiceSpinner)
+        if (::voiceSpinner.isInitialized) updateVoicePicker(voiceSpinner)
         if (::audioVoiceSpinner.isInitialized) updateVoicePicker(audioVoiceSpinner)
+    }
+
+    private fun selectedEngineId(): String {
+        if (!::engineSpinner.isInitialized) return studioPreferences.getString("selected_engine", "neutts") ?: "neutts"
+        return if (engineSpinner.selectedItemPosition == 1) "tiny-voca-hindi" else "neutts"
+    }
+
+    private fun validateTinyVocaHindiModel(): String? {
+        val model = File(modelFolder, TinyVocaHindiRegistry.MODEL_FILE)
+        return if (!model.isFile || model.length() <= 0L) {
+            "Tiny Voca Hindi model is missing. Import ${TinyVocaHindiRegistry.MODEL_FILE} first."
+        } else null
     }
 
     private fun selectedThreadCount(): Int {
@@ -996,19 +996,20 @@ class MainActivity : Activity() {
             return
         }
 
-        val modelError = validateModels()
+        val engineId = selectedEngineId()
+        val modelError = if (engineId == "tiny-voca-hindi") validateTinyVocaHindiModel() else validateModels()
         if (modelError != null) {
             Toast.makeText(this, modelError, Toast.LENGTH_LONG).show()
             return
         }
 
-        val selectedVoice = audioVoiceSpinner.selectedItem?.toString()
-            ?: ""
+        val selectedVoice = if (engineId == "tiny-voca-hindi") "female-hi" else audioVoiceSpinner.selectedItem?.toString() ?: ""
+        val selectedStyle = if (engineId == "tiny-voca-hindi") speakingStyleSpinner.selectedItem?.toString() ?: "neutral" else null
+        val language = if (engineId == "tiny-voca-hindi") "hi" else "en"
         val selectedOutputFormat = outputFormatSpinner.selectedItem?.toString() ?: "WAV"
+        val transcript = if (engineId == "tiny-voca-hindi") null else transcriptForVoice(selectedVoice)
 
-        val transcript = transcriptForVoice(selectedVoice)
-
-        if (transcript == null) {
+        if (engineId == "neutts" && transcript == null) {
             Toast.makeText(
                 this,
                 "This voice has no transcript information. Create it again using the custom voice section.",
@@ -1051,7 +1052,7 @@ class MainActivity : Activity() {
         cancelGenerationButton.text = "Cancel generation"
         generateButton.text = "Generating speech…"
         generateButton.alpha = 0.65f
-        outputStatus.text = "Loading NeuTTS CPU engine…"
+        outputStatus.text = "Loading $engineId CPU engine…"
         progressLabel.text = "Preparing ${chunks.size} sections…"
         generationProgress.progress = 0
         generatedAudio = null
@@ -1071,19 +1072,19 @@ class MainActivity : Activity() {
             var engine: TtsEngine? = null
 
             try {
-                val openedEngine = EngineRegistry.create("neutts")
+                val openedEngine = EngineRegistry.create(engineId)
                 engine = openedEngine
 
                 val opened = openedEngine.open(
                     EngineSessionRequest(
                         modelDirectory = modelFolder,
                         voiceId = selectedVoice,
-                        voiceReference = EngineVoiceReference(
+                        voiceReference = if (engineId == "neutts") EngineVoiceReference(
                             assetFileName = selectedVoice,
                             transcript = transcript,
                             language = "en"
-                        ),
-                        language = "en",
+                        ) else null,
+                        language = language,
                         threadCount = generationThreadCount
                     )
                 )
@@ -1111,8 +1112,9 @@ class MainActivity : Activity() {
                     val audio = openedEngine.synthesize(
                         SpeechRequest(
                             text = chunk,
-                            language = "en",
-                            voiceId = selectedVoice
+                            language = language,
+                            voiceId = selectedVoice,
+                            speakingStyle = selectedStyle
                         )
                     )
                     if (cancelGenerationRequested) {
@@ -1155,9 +1157,9 @@ class MainActivity : Activity() {
                 var autoSaveError: String? = null
                 val savedAudioName = try {
                     if (selectedOutputFormat.equals("MP3", ignoreCase = true)) {
-                        studioLibrary.saveMp3(samples, "NeuTTS-$selectedVoice", bitrate = generationMp3Bitrate)
+                        studioLibrary.saveMp3(samples, "$engineId-$selectedVoice", bitrate = generationMp3Bitrate)
                     } else {
-                        studioLibrary.saveWav(samples, "NeuTTS-$selectedVoice")
+                        studioLibrary.saveWav(samples, "$engineId-$selectedVoice")
                     }
                 } catch (e: Exception) {
                     autoSaveError = e.message ?: "Unknown storage error"
@@ -1210,7 +1212,7 @@ class MainActivity : Activity() {
 
                     Toast.makeText(
                         this,
-                        if (cancelled) "Generation cancelled." else "NeuTTS error: $error",
+                        if (cancelled) "Generation cancelled." else "$engineId error: $error",
                         Toast.LENGTH_LONG
                     ).show()
                 }
@@ -2079,10 +2081,51 @@ class MainActivity : Activity() {
             setSingleLine(false)
         }
 
+        section(audioPage, "TTS engine", "Select the model family for this generation")
+        engineSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@MainActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                listOf("NeuTTS • English / voice cloning", "Tiny Voca Hindi 5M • Hindi")
+            )
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = rounded(card, 12)
+            setSelection(if (studioPreferences.getString("selected_engine", "neutts") == "tiny-voca-hindi") 1 else 0)
+            onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+                override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+                override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    val engineId = if (position == 1) "tiny-voca-hindi" else "neutts"
+                    studioPreferences.edit().putString("selected_engine", engineId).apply()
+                    if (::audioVoiceSpinner.isInitialized) refreshModelStatus()
+                    if (::speakingStyleSpinner.isInitialized) speakingStyleSpinner.isEnabled = engineId == "tiny-voca-hindi"
+                }
+            }
+        }
+        audioPage.addView(engineSpinner, LinearLayout.LayoutParams(-1, dp(50)))
+        addSpace(audioPage, 12)
+        audioPage.addView(label("Hindi speaking style (Tiny Voca only)", 13f, white, true))
+        addSpace(audioPage, 5)
+        speakingStyleSpinner = Spinner(this).apply {
+            val styles = TinyVocaHindiRegistry.STYLES
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, styles)
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = rounded(card, 12)
+            setSelection(styles.indexOf(studioPreferences.getString("tiny_voca_style", "neutral")).takeIf { it >= 0 } ?: 0)
+            isEnabled = selectedEngineId() == "tiny-voca-hindi"
+            onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+                override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+                override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    studioPreferences.edit().putString("tiny_voca_style", styles[position]).apply()
+                }
+            }
+        }
+        audioPage.addView(speakingStyleSpinner, LinearLayout.LayoutParams(-1, dp(48)))
+        addSpace(audioPage, 18)
+
         section(
             audioPage,
             "Voice for speech generation",
-            "Choose the voice that will read your script"
+            "NeuTTS uses imported voices; Tiny Voca Hindi has one built-in female voice"
         )
         audioVoiceSpinner = Spinner(this).apply {
             adapter = ArrayAdapter(

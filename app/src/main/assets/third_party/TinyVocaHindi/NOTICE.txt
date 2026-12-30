@@ -1,0 +1,23 @@
+Tiny Voca Hindi 5M
+
+The tiny_voca/ implementation is a modified copy of tiny-voca by Muhammed Nazeem
+(https://github.com/n4ze3m/tiny-voca), licensed under Apache License 2.0.
+The Hindi project adds a Devanagari phonemizer, Rasa speaking styles, a soft pitch
+limiter, a 5M configuration and a per-bin synthesizer.
+
+The model weights were trained on the Rasa dataset by AI4Bharat
+(https://huggingface.co/datasets/ai4bharat/Rasa), licensed under CC BY 4.0.
+The model weights are released under CC BY 4.0. The WavLM model was used only
+during training and is not part of the released model.
+
+The C++ engine is built against ggml (https://github.com/ggml-org/ggml),
+licensed under the MIT License.
+
+Upstream source and model:
+https://huggingface.co/RL10x/tiny-voca-hindi-5m
+Pinned source revision: e437154f411a62df5fdeb5e828d1003944ebba96
+
+This application does not bundle the model weights. Users import the GGUF file
+separately. The 14-language Tiny Voca Indic variant is not included in this stage;
+its upstream phonemizer loads eSpeak NG (GPL-3.0) dynamically, so that runtime and
+its redistribution obligations require a separate integration and review.
