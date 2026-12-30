@@ -1,6 +1,6 @@
 # NeuTTS Studio
 
-Offline multi-engine AI text-to-speech studio for Android, powered by NeuTTS, Tiny Voca Hindi and Sherpa-ONNX runtimes.
+Offline multi-engine AI text-to-speech studio for Android, powered by NeuTTS, Tiny Voca Hindi, Sherpa-ONNX and installed Android system TTS voices.
 
 ## Current build
 
@@ -46,10 +46,23 @@ Offline multi-engine AI text-to-speech studio for Android, powered by NeuTTS, Ti
 - User-facing files are saved under `Internal Storage/Documents/NeuTTS Studio/`.
 - Generated audio is listed in History; the Files tab focuses on models, engine resources, and voices.
 
-## Build
+## Build and automated validation
 
-GitHub Actions builds the arm64-v8a NeuTTS engine AAR, then assembles and signs the Android APK. The APK workflow verifies the signing certificate before uploading the artifact.
+GitHub Actions builds the arm64-v8a NeuTTS engine AAR, runs JVM unit tests, then assembles and signs the Android APK. The APK workflow verifies the signing certificate before uploading the artifact.
 
-## Release validation
+The JVM tests cover audio-buffer invariants and engine-manifest consistency. They do not exercise native inference, device TTS providers, Android media storage, audio playback, or hardware-specific codec behaviour.
 
-A successful CI build verifies compilation, packaging, native library inclusion, and APK signing. It does not replace device testing. Native cancellation, low-storage recovery, long-session memory behaviour, and Android media-provider compatibility still require final on-device validation.
+## Final device validation
+
+A successful CI build verifies compilation, JVM tests, packaging, native library inclusion, and APK signing. It does not replace device testing. The consolidated on-device test should cover:
+
+1. Install/update over the previous build and confirm existing app data remains available.
+2. Generate speech with NeuTTS, Tiny Voca Hindi, Supertonic 3, and Android System TTS where an offline voice is installed.
+3. Generate long text, cancel during synthesis, then generate again.
+4. Play, pause, resume, seek, and stop generated audio.
+5. Export WAV and MP3, then open both files from shared storage.
+6. Import/export voice bundles and model files; verify Files and History after restarting the app.
+7. Test low-storage and interrupted-save behaviour.
+8. Repeat long generations and observe memory, temperature, and stability.
+
+Model files are not bundled in the APK. Install/import the required model packs separately, and note that Android System TTS language availability depends on the device provider.

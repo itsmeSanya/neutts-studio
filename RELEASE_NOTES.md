@@ -4,23 +4,23 @@ This is a consolidated development build. The app version and versionCode are in
 
 ## Included
 
-- Offline CPU speech generation and long-text chunking.
-- WAV and MP3 output with selectable MP3 bitrate.
+- Offline speech generation across the NeuTTS, Tiny Voca Hindi, Supertonic 3 and Android System TTS engine adapters.
+- Long-text chunking, cancellation, WAV and MP3 output.
 - Custom voice creation and voice bundle import/export.
 - Files and History library workflows.
-- Safer model/voice imports and ZIP validation.
+- Safer model/voice imports, verified Supertonic model-pack installation and guarded ZIP extraction.
 - Audio decoder memory and timeout safeguards.
-- Native streaming synthesis cancellation.
-- Improved generation cleanup and safeguards against oversized audio buffers.
-- CI build, signing verification, and APK artifact packaging.
+- Native synthesis cancellation and generation cleanup.
+- JVM unit tests for shared audio-buffer invariants and engine-manifest consistency.
+- CI build, unit-test execution, signing verification, and APK artifact packaging.
 
-## Still requires device validation
+## Still requires consolidated device validation
 
-- Cancel during an active native synthesis section, then generate again.
-- Cancel while the engine is opening.
+- Confirm all available engines generate speech on the target device; Android System TTS requires installed offline voice data.
+- Cancel during active synthesis, then generate again.
 - Repeated long generations and memory/thermal behaviour.
 - Low-storage and interrupted-save recovery.
 - Confirm History entries and shared files remain consistent after app restart.
-- Confirm supported recording formats on the target Android device.
+- Confirm supported recording formats and WAV/MP3 playback on the target device.
 
 No version number change is included in this build.

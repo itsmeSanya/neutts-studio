@@ -45,6 +45,10 @@ android {
             isMinifyEnabled = false
         }
     }
+
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
 }
 
 val lameAar by configurations.creating {
@@ -56,6 +60,8 @@ dependencies {
     add(lameAar.name, "net.qiujuer.lame:lame:1.0.0")
     implementation("com.github.k2-fsa:sherpa-onnx:v2.0.4")
     implementation("org.apache.commons:commons-compress:1.27.1")
+
+    testImplementation("junit:junit:4.13.2")
 }
 
 val extractLameNative by tasks.registering(Sync::class) {
