@@ -12,8 +12,8 @@ Offline multi-engine AI text-to-speech studio for Android, powered by NeuTTS, Ti
 
 ## Features
 
-- Offline speech generation using local NeuTTS, Tiny Voca Hindi or Supertonic 3 model files.
-- Independent runtime adapters: NeuTTS (English, voice cloning), Tiny Voca Hindi 5M (Hindi, eight styles) and Sherpa-ONNX Supertonic 3 (31 languages, 10 preset speakers, speed control).
+- Offline speech generation using local NeuTTS, Tiny Voca Hindi or Supertonic 3 model files, plus installed Android system TTS voices.
+- Independent runtime adapters: NeuTTS (English, voice cloning), Tiny Voca Hindi 5M (Hindi, eight styles), Sherpa-ONNX Supertonic 3 (31 languages, 10 preset speakers, speed control), and Android System TTS (device-installed offline voices).
 - Long-text generation in configurable chunks, assembled into one audio result.
 - WAV and MP3 export, including selectable MP3 bitrate.
 - CPU thread and chunk-size controls, with saved preferences.
@@ -28,6 +28,12 @@ Offline multi-engine AI text-to-speech studio for Android, powered by NeuTTS, Ti
 - Manifest-driven model catalogue with device compatibility and asset integrity inspection.
 - Supertonic 3 verified model-pack download and safe bzip2/tar extraction with rollback.
 - Resumable HTTPS model downloads with mandatory pinned SHA-256 verification and atomic installation when verified catalogue metadata is available.
+
+## Android system TTS
+
+- Uses the Android TTS provider already installed on the device. Only voices marked as not requiring a network connection are eligible; the app does not silently fall back to network synthesis.
+- Voice data is installed and licensed by the device TTS provider. Use the Audio tab’s “Manage / install Android offline voice data” action, or Android Settings → Text-to-speech output.
+- Language availability varies by device and provider. The app reports when an offline voice for the selected language is not installed.
 
 ## Model licensing
 

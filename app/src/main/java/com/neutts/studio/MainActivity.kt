@@ -60,6 +60,7 @@ class MainActivity : Activity() {
     private lateinit var engineSpinner: Spinner
     private lateinit var speakingStyleSpinner: Spinner
     private lateinit var supertonicLanguageSpinner: Spinner
+    private lateinit var androidTtsLanguageSpinner: Spinner
     private lateinit var supertonicSpeedSpinner: Spinner
     private lateinit var outputFormatSpinner: Spinner
     private lateinit var mp3BitrateSpinner: Spinner
@@ -659,12 +660,18 @@ class MainActivity : Activity() {
             else -> "No model files imported yet."
         }
 
+        if (selectedEngineId() == AndroidSystemTtsRegistry.ENGINE_ID) modelStatus.text = "Android System TTS uses device-installed offline voices; no separate model import is required."
         val voiceNames = if (voices.isEmpty()) listOf("No voice imported") else voices
         fun updateVoicePicker(picker: Spinner) {
             val isAudioPicker = picker === audioVoiceSpinner
             if (isAudioPicker && selectedEngineId() == "tiny-voca-hindi") {
                 picker.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, listOf("Built-in female voice • Hindi"))
                 picker.isEnabled = false
+                return
+            }
+            if (isAudioPicker && selectedEngineId() == AndroidSystemTtsRegistry.ENGINE_ID) {
+                picker.isEnabled = false
+                picker.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, listOf("Automatically selected installed offline voice"))
                 return
             }
             if (isAudioPicker && selectedEngineId() == "supertonic-3") {
@@ -702,6 +709,7 @@ class MainActivity : Activity() {
         return when (engineSpinner.selectedItemPosition) {
             1 -> "tiny-voca-hindi"
             2 -> "supertonic-3"
+            3 -> AndroidSystemTtsRegistry.ENGINE_ID
             else -> "neutts"
         }
     }
@@ -724,6 +732,12 @@ class MainActivity : Activity() {
         if (!::supertonicLanguageSpinner.isInitialized) return studioPreferences.getString("supertonic_language", "hi") ?: "hi"
         return supertonicLanguageSpinner.selectedItem?.toString()?.substringAfter("•")?.trim()
             ?.takeIf { it in SupertonicRegistry.LANGUAGES } ?: "hi"
+    }
+
+    private fun selectedAndroidTtsLanguage(): String {
+        if (!::androidTtsLanguageSpinner.isInitialized) return studioPreferences.getString("android_tts_language", "hi") ?: "hi"
+        return androidTtsLanguageSpinner.selectedItem?.toString()?.substringAfter("•")?.trim()
+            ?.takeIf { it in AndroidSystemTtsRegistry.LANGUAGES } ?: "hi"
     }
 
     private fun selectedSupertonicSpeed(): Float {
@@ -1099,6 +1113,7 @@ class MainActivity : Activity() {
         val modelError = when (engineId) {
             "tiny-voca-hindi" -> validateTinyVocaHindiModel()
             "supertonic-3" -> validateSupertonicModel()
+            AndroidSystemTtsRegistry.ENGINE_ID -> null
             else -> validateModels()
         }
         if (modelError != null) {
@@ -1109,15 +1124,17 @@ class MainActivity : Activity() {
         val selectedVoice = when (engineId) {
             "tiny-voca-hindi" -> "female-hi"
             "supertonic-3" -> "speaker-" + (((audioVoiceSpinner.selectedItem?.toString()?.substringAfterLast(' ')?.toIntOrNull() ?: 1) - 1).coerceIn(0, 9))
+            AndroidSystemTtsRegistry.ENGINE_ID -> "auto"
             else -> audioVoiceSpinner.selectedItem?.toString() ?: ""
         }
         val selectedStyle = if (engineId == "tiny-voca-hindi") speakingStyleSpinner.selectedItem?.toString() ?: "neutral" else null
         val language = when (engineId) {
             "tiny-voca-hindi" -> "hi"
             "supertonic-3" -> selectedSupertonicLanguage()
+            AndroidSystemTtsRegistry.ENGINE_ID -> selectedAndroidTtsLanguage()
             else -> "en"
         }
-        val selectedSpeed = if (engineId == "supertonic-3") selectedSupertonicSpeed() else null
+        val selectedSpeed = if (engineId == "supertonic-3" || engineId == AndroidSystemTtsRegistry.ENGINE_ID) selectedSupertonicSpeed() else null
         val selectedOutputFormat = outputFormatSpinner.selectedItem?.toString() ?: "WAV"
         val transcript = if (engineId == "neutts") transcriptForVoice(selectedVoice) else null
 
@@ -1184,7 +1201,7 @@ class MainActivity : Activity() {
             var engine: TtsEngine? = null
 
             try {
-                val openedEngine = EngineRegistry.create(engineId)
+                val openedEngine = EngineRegistry.create(engineId, applicationContext)
                 engine = openedEngine
 
                 val opened = openedEngine.open(
@@ -2058,6 +2075,7 @@ class MainActivity : Activity() {
                 val profile = ModelManager(modelFolder).inspect(manifest)
                 val missing = profile.assets.filter { it.requirement.requiredForSynthesis && !it.installed }
                 val state = when {
+                    manifest.id == AndroidSystemTtsRegistry.ENGINE_ID -> "Device runtime • offline voice availability checked at generation time"
                     !profile.compatible -> "Not compatible with this device"
                     profile.readyForSynthesis -> "Ready for synthesis"
                     else -> "Needs ${missing.size} required asset(s)"
@@ -2224,13 +2242,14 @@ class MainActivity : Activity() {
             adapter = ArrayAdapter(
                 this@MainActivity,
                 android.R.layout.simple_spinner_dropdown_item,
-                listOf("NeuTTS • English / voice cloning", "Tiny Voca Hindi 5M • Hindi", "Supertonic 3 • 31 languages / 10 speakers")
+                listOf("NeuTTS • English / voice cloning", "Tiny Voca Hindi 5M • Hindi", "Supertonic 3 • 31 languages / 10 speakers", "Android System TTS • installed offline voices")
             )
             setPadding(dp(10), dp(5), dp(10), dp(5))
             background = rounded(card, 12)
             setSelection(when (studioPreferences.getString("selected_engine", "neutts")) {
                 "tiny-voca-hindi" -> 1
                 "supertonic-3" -> 2
+                AndroidSystemTtsRegistry.ENGINE_ID -> 3
                 else -> 0
             })
             onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
@@ -2239,13 +2258,15 @@ class MainActivity : Activity() {
                     val engineId = when (position) {
                         1 -> "tiny-voca-hindi"
                         2 -> "supertonic-3"
+                        3 -> AndroidSystemTtsRegistry.ENGINE_ID
                         else -> "neutts"
                     }
                     studioPreferences.edit().putString("selected_engine", engineId).apply()
                     if (::audioVoiceSpinner.isInitialized) refreshModelStatus()
                     if (::speakingStyleSpinner.isInitialized) speakingStyleSpinner.isEnabled = engineId == "tiny-voca-hindi"
                     if (::supertonicLanguageSpinner.isInitialized) supertonicLanguageSpinner.isEnabled = engineId == "supertonic-3"
-                    if (::supertonicSpeedSpinner.isInitialized) supertonicSpeedSpinner.isEnabled = engineId == "supertonic-3"
+                    if (::supertonicSpeedSpinner.isInitialized) supertonicSpeedSpinner.isEnabled = engineId == "supertonic-3" || engineId == AndroidSystemTtsRegistry.ENGINE_ID
+                    if (::androidTtsLanguageSpinner.isInitialized) androidTtsLanguageSpinner.isEnabled = engineId == AndroidSystemTtsRegistry.ENGINE_ID
                 }
             }
         }
@@ -2288,7 +2309,7 @@ class MainActivity : Activity() {
         }
         audioPage.addView(supertonicLanguageSpinner, LinearLayout.LayoutParams(-1, dp(48)))
         addSpace(audioPage, 10)
-        audioPage.addView(label("Supertonic 3 generation speed", 13f, white, true))
+        audioPage.addView(label("Generation speed (Supertonic 3 / Android TTS)", 13f, white, true))
         addSpace(audioPage, 5)
         supertonicSpeedSpinner = Spinner(this).apply {
             val speeds = listOf("0.75×", "1.0×", "1.25×", "1.5×", "1.75×")
@@ -2297,7 +2318,7 @@ class MainActivity : Activity() {
             background = rounded(card, 12)
             val saved = studioPreferences.getFloat("supertonic_speed", 1.0f)
             setSelection(speeds.indexOfFirst { it.substringBefore('×').toFloatOrNull() == saved }.let { if (it >= 0) it else 1 })
-            isEnabled = selectedEngineId() == "supertonic-3"
+            isEnabled = selectedEngineId() == "supertonic-3" || selectedEngineId() == AndroidSystemTtsRegistry.ENGINE_ID
             onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
                 override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
                 override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
@@ -2306,12 +2327,50 @@ class MainActivity : Activity() {
             }
         }
         audioPage.addView(supertonicSpeedSpinner, LinearLayout.LayoutParams(-1, dp(48)))
+        addSpace(audioPage, 12)
+        audioPage.addView(label("Android System TTS language (installed offline voices only)", 13f, white, true))
+        addSpace(audioPage, 5)
+        androidTtsLanguageSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, AndroidSystemTtsRegistry.LANGUAGE_OPTIONS)
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = rounded(card, 12)
+            val saved = studioPreferences.getString("android_tts_language", "hi") ?: "hi"
+            setSelection(AndroidSystemTtsRegistry.LANGUAGE_OPTIONS.indexOfFirst { it.endsWith("• $saved") }.coerceAtLeast(0))
+            isEnabled = selectedEngineId() == AndroidSystemTtsRegistry.ENGINE_ID
+            onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+                override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+                override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    val code = AndroidSystemTtsRegistry.LANGUAGE_OPTIONS[position].substringAfter("•").trim()
+                    studioPreferences.edit().putString("android_tts_language", code).apply()
+                }
+            }
+        }
+        audioPage.addView(androidTtsLanguageSpinner, LinearLayout.LayoutParams(-1, dp(48)))
+        addSpace(audioPage, 7)
+        val installSystemVoiceData = TextView(this).apply {
+            text = "Manage / install Android offline voice data"
+            textSize = 12f
+            gravity = Gravity.CENTER
+            setTextColor(white)
+            setPadding(dp(10), dp(11), dp(10), dp(11))
+            background = rounded(Color.rgb(45, 54, 75), 10)
+            setOnClickListener {
+                try {
+                    startActivity(Intent(android.speech.tts.TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA))
+                } catch (_: Exception) {
+                    try { startActivity(Intent("com.android.settings.TTS_SETTINGS")) } catch (_: Exception) {
+                        Toast.makeText(this@MainActivity, "Open Android Settings → Text-to-speech output to install offline voices.", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+        audioPage.addView(installSystemVoiceData, LinearLayout.LayoutParams(-1, dp(42)))
         addSpace(audioPage, 18)
 
         section(
             audioPage,
             "Voice for speech generation",
-            "NeuTTS uses imported voices; Tiny Voca has one female voice; Supertonic has ten preset speakers"
+            "NeuTTS uses imported voices; Tiny Voca has one female voice; Supertonic has ten preset speakers; Android TTS auto-selects an installed offline voice"
         )
         audioVoiceSpinner = Spinner(this).apply {
             adapter = ArrayAdapter(
