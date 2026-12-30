@@ -1913,6 +1913,27 @@ class MainActivity : Activity() {
                 actions.addView(action("Delete") { confirmDeletePrivateResource(file, isVoice) }, LinearLayout.LayoutParams(0, dp(36), 1f).apply { leftMargin = dp(4) })
                 addSpace(row, 8); row.addView(actions); fileListContainer.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
             }
+            addHeading("Model catalogue & requirements", "Installed profiles, compatibility and required assets")
+            EngineRegistry.availableManifests().forEach { manifest ->
+                val profile = ModelManager(modelFolder).inspect(manifest)
+                val missing = profile.assets.filter { it.requirement.requiredForSynthesis && !it.installed }
+                val state = when {
+                    !profile.compatible -> "Not compatible with this device"
+                    profile.readyForSynthesis -> "Ready for synthesis"
+                    else -> "Needs ${missing.size} required asset(s)"
+                }
+                val requirementText = profile.assets.joinToString("\n") { asset ->
+                    val label = when {
+                        asset.problem != null -> "invalid: ${asset.problem}"
+                        asset.installed -> "installed • ${asset.actualSizeBytes} bytes"
+                        else -> "missing"
+                    }
+                    "• ${asset.requirement.fileName} — ${asset.requirement.role} — $label"
+                }
+                val capabilityText = "Languages: ${manifest.languages.joinToString()} • Runtime: ${manifest.runtimeId}\nABI: ${manifest.supportedAbis.joinToString()} • Android API ${manifest.minimumAndroidApi}+ • CPU: ${if (manifest.supportsCpu) "supported" else "not declared"}\nVoice cloning: ${if (manifest.supportsVoiceCloning) "yes" else "no"} • Streaming: ${if (manifest.supportsStreaming) "yes" else "no"} • Cancellation: ${if (manifest.supportsCancellation) "yes" else "no"}\nLicense: ${manifest.licenseId}\n${manifest.notes}\n\nAssets:\n${requirementText}"
+                addResource(manifest.displayName, "${state}\n$capabilityText")
+            }
+            addResource("Download verification", "The manager supports resumable HTTPS downloads, atomic installation and SHA-256 verification. A download is enabled only when the catalogue contains a verified HTTPS URL and pinned SHA-256. NeuTTS currently has no audited download URL/hash in its manifest; import its assets from a trusted source.")
             addHeading("Created & loaded voices", "Rename, export, share or delete voice bundles")
             if (voices.isEmpty()) addResource("No voices loaded", "Import a voice bundle or create a custom voice.") else voices.forEach { voice ->
                 val transcript = File(modelFolder, voice.name + ".transcript")

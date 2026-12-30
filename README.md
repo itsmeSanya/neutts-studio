@@ -21,7 +21,7 @@ Offline AI text-to-speech studio for Android, powered by the NeuTTS CPU engine.
 - Shared Documents/NeuTTS Studio library for generated audio and created voices.
 - History records, playback controls, seeking, rename, export, and deletion.
 - File import validation and guarded ZIP extraction.
-- Native synthesis cancellation support.
+- Native synthesis cancellation support.\n- Manifest-driven model catalogue with device compatibility and asset integrity inspection.\n- Resumable HTTPS model downloads with mandatory pinned SHA-256 verification and atomic installation when verified catalogue metadata is available.
 
 ## Storage
 
